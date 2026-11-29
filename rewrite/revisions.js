@@ -165,7 +165,16 @@ export async function collapse(job, result) {
     final.swipe_id = rewrittenSwipe;
     final.swipe_info = [...original.swipe_info, info(final)];
     mergeSwipeVariables(original, result, final);
-    ctx.chat.splice(job.index, ctx.chat.length - job.index, final);
+    // Keep the card's own entries that sat after the reply (rendered panels,
+    // tool results, inserted notices). They were snapshotted when the job started
+    // and are restored unchanged, so a card that renders its state in a follow-up
+    // message does not lose it when the newer version replaces the turn.
+    // Every non-user entry the card left after the reply is restored verbatim.
+    // Inserted system notices are part of the card's presentation and were the
+    // reason the previous version deleted them.
+    const tail = (job.tail ?? []).filter(message => !message.is_user
+        && message.extra?.[TEMP]?.id !== job.id);
+    ctx.chat.splice(job.index, ctx.chat.length - job.index, final, ...tail);
     commitMvu(job, final);
     job.settled = true;
     await ctx.saveChat();
@@ -178,6 +187,17 @@ export async function collapse(job, result) {
     if (keyOf(getContext()) !== job.key) return;
     await ctx.eventSource.emit(ctx.eventTypes.CHARACTER_MESSAGE_RENDERED, job.index, 'swipe');
     requestAnimationFrame(() => { if (keyOf(getContext()) === job.key) applyAnchor(pin); });
+    // Re-insert the card's own trailing entries into the DOM. They were kept in
+    // the chat array above; without a render the panels after the reply disappear
+    // until the next reload even though their data survived.
+    for (const message of tail) {
+        const index = ctx.chat.indexOf(message);
+        if (index > job.index && !document.querySelector(`#chat > .mes[mesid="${index}"]`)) {
+            ctx.addOneMessage(message, { type: 'swipe', forceId: index, scroll: false });
+        }
+    }
+    if (tail.length) await ctx.eventSource.emit(ctx.eventTypes.MORE_MESSAGES_LOADED);
+    if (keyOf(getContext()) !== job.key) return;
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== final) return;
     final.swipes[final.swipe_id] = final.mes;
     final.swipe_info[final.swipe_id] = info(final);

@@ -103,7 +103,12 @@ export async function generateInplace(job) {
         if (console.warn === capture) console.warn = warn;
     }
     job.awaitingNativeSwipe = false;
-    if (job.nativeError) throw job.nativeError;
+    // An extension that truncates the stream calls stopGeneration(), which aborts
+    // the read and surfaces as a swipe failure. That is the card's normal output
+    // shape, not a broken rewrite: if usable text arrived, keep it and let the
+    // caller commit the truncated version. Only a truly empty result is an error.
+    const abortedWithText = job.stopRequested && Boolean(getInplaceReply(job));
+    if (job.nativeError && !abortedWithText) throw job.nativeError;
     if (!job.nativeStarted || !ownsInplace(job)) throw new Error('原楼重写未开始或聊天已变化；请确认末页右箭头设为生成新版本');
     const result = getInplaceReply(job);
     if (result) return result;
@@ -167,10 +172,20 @@ export async function commitInplace(job, result) {
     // not a newly received ordinary chat turn followed by a deletion.
     for (const key of Object.keys(job.source)) if (!Object.hasOwn(final, key)) delete job.source[key];
     Object.assign(job.source, final);
-    if (ctx.chat.length > job.index + 1) ctx.chat.splice(job.index + 1);
+    // Keep the card's own trailing entries (rendered panels, tool results, notices)
+    // that were snapshotted when the job started. The rewrite replaces the reply
+    // only; dropping them made cards that render state below the reply lose it.
+    const tail = (job.tail ?? []).filter(message => !message.is_user);
+    if (ctx.chat.length > job.index + 1) ctx.chat.splice(job.index + 1, ctx.chat.length - job.index - 1, ...tail);
     job.settled = true;
     clearInplacePrompts(job);
     ctx.addOneMessage(job.source, { type: 'swipe', forceId: job.index, scroll: false });
+    for (const message of tail) {
+        const index = ctx.chat.indexOf(message);
+        if (index > job.index && !document.querySelector(`#chat > .mes[mesid="${index}"]`)) {
+            ctx.addOneMessage(message, { type: 'swipe', forceId: index, scroll: false });
+        }
+    }
     await ctx.saveChat();
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_UPDATED, job.index);
     if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== job.source) return;

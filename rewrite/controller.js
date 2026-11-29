@@ -5,21 +5,33 @@ import { hasPendingFileAttachment } from '../../../../chats.js';
 import { getRegexedString, regex_placement } from '../../../regex/engine.js';
 import { createRewriteUI } from './ui.js';
 import { resolveManualRewriteConnection } from './routing.js';
-import { createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
+import { backgroundDelay, createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
 import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
 import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js';
 
-export const DEFAULT_FEEDBACK = `请检查上一轮正文，并在保留用户意图、已发生事实和角色设定的前提下重写。
-只修正确有必要的问题，不为追求变化而更换剧情走向，不新增未经铺垫的关键设定、人物或事件。
-重点检查：
-1. 角色只能依据亲历、被告知或可合理推断的信息行动。不得知道他人未公开的内心、秘密、离场事件或作者视角信息；合理猜测应体现不确定性。
-2. 角色的言行、情绪和关系变化应有前文依据，符合性格与处境，避免突然转变、脸谱化和过度反应。
-3. 不替用户角色擅自作出重要决定或完成关键行动；不重复已有内容，不无故跳过正在进行的事件。
-4. 台词符合说话者身份和当时情绪，避免解释已知信息、长篇说教和多人使用相同口吻。
-5. 删除重复、堆砌和无效修饰，保持场景连续、动作清楚、详略得当。
-只输出完整重写正文，不输出审校过程、问题清单、修改说明或前后对比。`;
+// The wording is deliberately split into immutable facts, rewrite quality and
+// text clean-up instead of one "check these" list: a single checklist made the
+// model treat rewriting as proofreading and only swap synonyms. Positive
+// requirements sit next to each prohibition so the model knows what to write
+// rather than only what to avoid.
+export const DEFAULT_FEEDBACK = `请重写上一条回复的正文。以下要求是你重新写作的约束，不是需要输出的检查清单。
+核心目的：只修正确有必要的问题，剧情走向、事件结果与用户意图保持不变，文字表达则重新组织；如无必要不新增未经铺垫的关键设定、人物或事件。
+1.【不可改变】用户意图、已发生的事实与事件结果、角色设定、场景的时间与地点。
+2.【知情边界】角色只能依据亲历、被告知或可合理推断的信息行动与说话。不得知道他人未公开的内心、秘密或离场后发生的事；不确定的判断要通过语气、迟疑或试探体现，而不是全知陈述。
+3.【人物一致】言行、情绪和关系变化必须有前文依据，符合性格与处境。避免突然转变、脸谱化和过度反应；情绪转折要有触发点，哪怕只是一个动作或一句话。
+4.【用户主权】不替用户角色作出重要决定或完成关键行动；不重复已有内容，不跳过正在进行的事件。
+5.【台词】符合说话者的身份、性格和当下情绪。按日常说话方式写：允许半句、改口、沉默、答非所问；不解释双方都知道的事，不长篇说教，不让不同角色共用一种口吻。
+6.【改写要求】在事实不变的前提下重新组织表达：调整句式长短与信息顺序，段落结构可重排，不照搬原句骨架；台词保留意图重新措辞。改写幅度体现在文字上，不体现在人设与剧情上。
+【文字清理】
+- 每句必须带来新信息、新动作或新反应，删除重复、堆砌和无效修饰。
+- 去AI术语腔：不写情绪的生理机制解释（生理性XX、不受控制地、本能地、条件反射般等），直接写表现，不写机制。
+- 去医学术语：躯干、胸腔、斜方肌等解剖名词，换成背、胸口、肩膀等日常说法。
+- 去美化套话：蝴蝶骨、天鹅颈、青葱玉指等文学化称呼，身体部位用直白名称或朴素形容。
+- 去汇报式旁白：不写「她之所以……是因为……」「从这一刻起……」，动机与心理落在动作、表情和语气里，由读者自己读出。
+- 保持场景连续、动作清楚、详略得当。
+直接输出重写后的完整正文，从第一个字起就是正文，不含任何说明、清单或前后对比。`;
 
 let installed = false;
 let ui;
@@ -28,7 +40,25 @@ let pending;
 let running;
 let scheduler;
 let sequence = 0;
+// Set when the stop came from the person (stop button, Esc) rather than from
+// another extension calling stopGeneration() mid-stream.
+let userStopRequested = false;
 let mvuReadyAt = 0;
+// Cards that truncate their own stream (regex cutoff, context guards, auto
+// continue) rewrite the message a few hundred ms after the stream ends. Anything
+// that reads the turn - queueing the rewrite or committing its result - has to
+// wait for that edit, otherwise it works on the pre-truncation snapshot.
+let textSettledAt = 0;
+// How long a card's own post-processing may still change the reply text after
+// the stream ended. Long enough for a deferred finaliser (st-regex-cutoff waits
+// before appending its closing tags), short enough not to delay a plain reply.
+const TEXT_SETTLE_MS = 800;
+// Deliberate pause before an automatic rewrite starts. A card that aborts its own
+// stream (regex cutoff calling stopGeneration) is still saving and patching the
+// message when core reports the end of generation; firing the second request
+// immediately made the rewrite run against a half-committed turn. Manual rewrites
+// are untouched: the person clicking the pen wants the request now.
+const AUTO_REWRITE_DELAY_MS = 2000;
 let status = '等待下一次生成';
 let deps;
 const subscriptions = [];
@@ -63,8 +93,13 @@ function swipeLooksActive() {
 function rewriteBlocker(ctx = getContext()) {
     if (core.isChatSaving) return '正在保存聊天';
     const stream = ctx.streamingProcessor;
-    if (stream?.isFinished || stream?.isFinalizing || stream?.isStopped) return '正在完成回复收尾';
-    if (core.is_send_press || stream) return '正在生成回复';
+    // Extensions that stop a reply mid-stream (stream truncation, auto-continue,
+    // context guards) call stopGeneration(), which leaves isStopped/isFinished set
+    // on the processor until core drops it. Treating those flags as "still busy"
+    // kept the queue retrying until the cycle was discarded, so cards whose output
+    // trips such a stopper never got an automatic rewrite.
+    if (stream?.isFinalizing) return '正在完成回复收尾';
+    if (core.is_send_press || (stream && !stream.isStopped && !stream.isFinished)) return '正在生成回复';
     // Native swipeGenerate() sets swipeState = SWIPING and then bails out with a
     // bare `return` when the target message DOM is not valid, never resetting the
     // state. Trusting that enum alone left the chat permanently "swiping": the
@@ -107,18 +142,54 @@ function clearPending() {
 const beginNotice = () => globalThis[Symbol.for('st.generation-notifications.sequence.v1')]?.begin?.() ?? null;
 
 function matches(attempt, ctx = getContext(), checkText = true) {
-    const last = ctx.chat.at(-1);
+    // Compare the turn by position and swipe rather than by object identity:
+    // sanitiser extensions rebuild the message object (MESSAGE_UPDATED) while the
+    // rewrite is queued, which used to invalidate an otherwise valid attempt.
+    const message = ctx.chat[attempt.index];
     return chatKey(ctx) === attempt.key && isSingleChat(ctx)
-        && last === attempt.message && !last.is_user && !last.is_system
-        && ctx.chat.length - 1 === attempt.index
-        && (last.swipe_id ?? 0) === attempt.swipeId && (!checkText || last.mes === attempt.text);
+        && Boolean(message) && !message.is_user && !message.is_system
+        && (message.swipe_id ?? 0) === attempt.swipeId && (!checkText || message.mes === attempt.text);
 }
 
 function latestReply(ctx = getContext()) {
-    const message = ctx.chat.at(-1);
-    if (!isSingleChat(ctx) || !message || message.is_user || message.is_system
-        || !message.mes?.trim() || message.mes.trim() === '...') return null;
-    return { key: chatKey(ctx), index: ctx.chat.length - 1, message, text: message.mes, swipeId: message.swipe_id ?? 0 };
+    // Manual rewrite must target the same turn the automatic queue would pick,
+    // otherwise cards that append system entries after a reply show a button that
+    // does nothing (its reply no longer matches the newest entry).
+    return replyCandidate(ctx);
+}
+
+/**
+ * Entries that are not a reply we may rewrite: inserted system notices and our
+ * own temporary feedback records. A real user turn is deliberately not skipped,
+ * so a reply is never rewritten across the person's newest message.
+ */
+const isInjected = message => Boolean(message)
+    && (message.is_system || message.extra?.auto_rewrite_temporary != null);
+
+/**
+ * Entries after the reply that belong to the card and must survive a rewrite:
+ * rendered panels, tool results, inserted notices. A user turn is the boundary
+ * and is never carried over.
+ */
+const isTailEntry = message => Boolean(message) && !message.is_user
+    && message.extra?.auto_rewrite_temporary == null;
+
+/**
+ * The reply waiting for an automatic rewrite. It is the newest assistant turn,
+ * not necessarily the newest chat entry: cards that render their own UI push
+ * system entries right after the reply (rendered panels, tool results, inserted
+ * notices), and a strict "last entry" rule then silently skipped the rewrite.
+ * A user message still ends the search: the person has already moved on.
+ */
+function replyCandidate(ctx = getContext(), key = chatKey(ctx)) {
+    if (!isSingleChat(ctx)) return null;
+    for (let index = ctx.chat.length - 1; index >= 0; index--) {
+        const message = ctx.chat[index];
+        if (isInjected(message)) continue;
+        if (message.is_user || !message.mes?.trim() || message.mes.trim() === '...') return null;
+        return { key, index, message, text: message.mes, swipeId: message.swipe_id ?? 0 };
+    }
+    return null;
 }
 
 function view() {
@@ -193,6 +264,44 @@ function queue() {
     scheduler?.request();
 }
 
+/**
+ * Hold an automatic rewrite until the turn is really finished: the card's own
+ * truncation finaliser runs a few hundred ms after the stream, and the message
+ * may be re-saved once more. Both the fixed delay and the settle window are
+ * treated as "not yet", so a card that keeps editing the reply only postpones
+ * the rewrite instead of being rewritten mid-edit.
+ */
+function autoRewriteNotBefore(attempt) {
+    const settled = attempt?.queuedAt ? attempt.queuedAt + AUTO_REWRITE_DELAY_MS : 0;
+    return Math.max(settled, textSettledAt);
+}
+
+/**
+ * Decide whether the newest assistant turn should be rewritten automatically.
+ * MESSAGE_RECEIVED and GENERATION_ENDED both call this; the attempt is replaced
+ * only when the candidate really changed, so double arming is harmless.
+ */
+function armReply(type) {
+    if (running || !settings().auto || !cycle?.eligible || cycle.attempted) return;
+    // Quiet/impersonate generations never produce a chat reply of their own.
+    if (type === 'first_message' || type === 'quiet' || type === 'impersonate') return;
+    const ctx = getContext();
+    const reply = replyCandidate(ctx, cycle.key);
+    if (!reply) return;
+    if (pending && pending.key === reply.key && pending.index === reply.index
+        && pending.swipeId === reply.swipeId && pending.text === reply.text) return;
+    // A processor left stopped/finished by an extension-side abort must not block
+    // the queue; only a live generation or an aborted read that still has content
+    // pending is a real reason to wait.
+    // Rewriting before the card's own truncation finaliser has run would copy the
+    // pre-truncation text; the rewrite would then carry a half-written tail.
+    pending = { cycleId: cycle.id, key: reply.key, index: reply.index, message: reply.message,
+        text: reply.text, swipeId: reply.swipeId, queuedAt: Date.now() };
+    cycle.notice ??= beginNotice();
+    if (Date.now() < autoRewriteNotBefore(pending)) { scheduler?.retry(TEXT_SETTLE_MS); return; }
+    queue();
+}
+
 function drainQueue() {
     if (!installed || !settings().auto || !pending || running) return;
     const attempt = pending;
@@ -205,6 +314,14 @@ function drainQueue() {
     const blocker = rewriteBlocker(ctx);
     if (blocker) { setStatus(blocker); scheduler?.retry(); return; }
     if (composerBusy()) { setStatus('输入框有草稿或附件，暂缓自动重写'); scheduler?.retry(); return; }
+    // The reply may still be post-processed (truncation appended by the card).
+    // Queue once more instead of freezing the old text into the rewrite job.
+    const notBefore = autoRewriteNotBefore(attempt);
+    if (Date.now() < notBefore) {
+        setStatus('等待截断收尾');
+        scheduler?.retry(Math.max(200, Math.min(TEXT_SETTLE_MS, notBefore - Date.now())));
+        return;
+    }
     attempt.text = attempt.message.mes;
     if (!attempt.text?.trim() || attempt.text.trim() === '...') { clearPending(); return; }
     cycle.attempted = true;
@@ -271,15 +388,47 @@ async function rewrite(attempt, automatic = true, notice = null) {
 
     const now = Date.now();
     const firstStarted = Date.parse(attempt.message.gen_started);
+    // Snapshot the turn only after the card finished editing it, otherwise the
+    // rewrite is generated from a half-truncated draft and the restored original
+    // would lose the appended closing tags. A single wait covers both gates: the
+    // card's settle window (refreshed by every post-stream edit) and, for an
+    // automatic rewrite, its deliberate pause after queueing. Manual rewrites only
+    // observe the settle window, so the pen never waits for the automatic delay.
+    // Recompute the gate on every pass: a finaliser appending its closing tags
+    // pushes the settle window further out, so a value captured once would let the
+    // loop exit on the stale deadline and snapshot a half-finished reply.
+    const readyAt = () => (automatic ? autoRewriteNotBefore(attempt) : textSettledAt);
+    if (Date.now() < readyAt()) setStatus('等待截断收尾');
+    // Loop rather than one delay: the finaliser may append its closing tags in
+    // more than one pass, and each pass extends the window.
+    for (let guard = 0; Date.now() < readyAt() && guard < 20; guard++) {
+        await backgroundDelay(Math.max(50, readyAt() - Date.now()));
+        if (!matches(attempt, getContext(), false)) {
+            notice?.finish(false);
+            setStatus('等待期间回复已变化');
+            return;
+        }
+    }
+    // Re-read the turn: the finaliser may have appended its closing tags while
+    // this job was waiting, and the snapshot below must contain them.
+    attempt.text = attempt.message.mes;
+    if (!attempt.text?.trim() || attempt.text.trim() === '...') { notice?.finish(false); return; }
     const job = {
         id: route.id,
         key: attempt.key, index: attempt.index, attempt, source: attempt.message,
         original: structuredClone(attempt.message), prefix: ctx.chat.slice(0, attempt.index),
+        // Tail entries that belong to the card rather than to the reply (rendered
+        // panels, tool results, inserted notices) are set aside while the rewrite
+        // runs and put back unchanged after the new version is committed.
+        tail: ctx.chat.slice(attempt.index + 1).filter(isTailEntry),
         cancelled: false, generating: false, automatic, notice: notice ?? beginNotice(), route,
         timing: { startedAt: automatic && Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now, rewriteStartedAt: now },
     };
     route.automatic = automatic;
     running = job;
+    // The rewrite request itself is a generation; any earlier stop marker no longer
+    // belongs to the turn under evaluation.
+    userStopRequested = false;
     job.phase = 'prepare';
     setStatus('正在准备重写');
     try {
@@ -332,6 +481,21 @@ async function rewrite(attempt, automatic = true, notice = null) {
             || !last.mes?.trim() || last.mes.trim() === '...') throw new Error('未收到可用的重写正文');
         job.phase = 'commit';
         if (!job.stopRequested) setStatus(job.mvu ? '正在整理重写稿的 MVU 变量' : '正在保存重写稿');
+        // The rewrite reply is truncated by the same card rule, so its closing
+        // tags are appended after the stream ends. Wait for that edit before the
+        // text is copied into the swipe, or the committed version keeps a cut tail.
+        if (Date.now() < textSettledAt) setStatus('等待截断收尾');
+        // Loop instead of a single delay: the finaliser may append its closing
+        // tags in more than one pass, and each pass refreshes textSettledAt.
+        for (let guard = 0; Date.now() < textSettledAt && guard < 20; guard++) {
+            await backgroundDelay(Math.max(50, textSettledAt - Date.now()));
+            if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
+        }
+        {
+            const settled = job.inplace ? getInplaceReply(job) : getContext().chat.at(-1);
+            if (settled && !settled.is_user && !settled.is_system && settled.mes?.trim()
+                && settled.mes.trim() !== '...') last = settled;
+        }
         await finishMvu(job, last, () => sameJob(job) && (job.inplace ? ownsInplace(job)
             : job.stopRequested ? ownsTail(job) : getContext().chat.at(-1) === last));
         job.timing.finishedAt ??= Date.now();
@@ -450,14 +614,25 @@ function enable() {
             }
             return;
         }
-        clearPending();
+        // Quiet/impersonate generations come from other extensions (MVU variable
+        // parsing, summary, memory). They never produce a rewriteable reply, so
+        // they must not replace the cycle of the real turn awaiting a rewrite.
+        if (type === 'quiet' || type === 'impersonate') {
+            if (type === 'quiet') mvuReadyAt = Date.now();
+            return;
+        }
+        if (pending) clearPending();
         cycle = {
             id: ++sequence, key: chatKey(), attempted: false,
             eligible: [undefined, 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(getContext()),
         };
+        userStopRequested = false;
         ui?.refresh();
     });
     subscribe(events.MESSAGE_RECEIVED, (id, type) => {
+        // A truncation finaliser edits the reply after the stream ended; start the
+        // settle window from that edit instead of from the raw stream end.
+        if (type !== 'quiet' && type !== 'impersonate') textSettledAt = Date.now() + TEXT_SETTLE_MS;
         if (running?.generating && !running.generationFinished && !running.stopRequested
             && type !== 'quiet' && sameJob(running) && Number(id) === getContext().chat.length - 1
             && (running.inplace ? ownsInplace(running) : ownsTail(running))) {
@@ -466,24 +641,23 @@ function enable() {
         }
         markStaging(running);
         ui?.refresh();
-        if (running || !settings().auto || !cycle?.eligible || cycle.attempted || type === 'first_message') return;
-        const ctx = getContext();
-        const stream = ctx.streamingProcessor;
-        if (stream?.isStopped || stream?.abortController?.signal.aborted) return;
-        const message = ctx.chat.at(-1);
-        const text = message?.mes;
-        if (chatKey(ctx) !== cycle.key || Number(id) !== ctx.chat.length - 1 || !message
-            || message.is_user || message.is_system || !text?.trim() || text.trim() === '...') return;
-        pending = { cycleId: cycle.id, key: cycle.key, index: Number(id), message, text, swipeId: message.swipe_id ?? 0 };
-        cycle.notice ??= beginNotice();
-        queue();
+        armReply(type);
     });
     subscribe(events.GENERATION_ENDED, () => {
         if (!running) mvuReadyAt = Date.now() + 3100;
+        textSettledAt = Math.max(textSettledAt, Date.now() + TEXT_SETTLE_MS);
         ui?.refresh();
+        // Cards that render extra entries after the reply, or stop it from another
+        // extension, do not deliver a usable MESSAGE_RECEIVED for our turn. The end
+        // of generation is the last chance to queue the rewrite.
+        armReply();
         queue();
     });
     subscribe('generation-notifications:finished', queue);
+    // Deferred finalisers (e.g. a regex cutoff appending closing tags) change the
+    // text through this event. Rewriting or committing before it lands would
+    // freeze a half-truncated reply, so refresh the settle window on every edit.
+    subscribe(events.MESSAGE_UPDATED, () => { textSettledAt = Date.now() + TEXT_SETTLE_MS; });
     subscribe(events.MESSAGE_EDITED, id => {
         if (pending && Number(id) === pending.index) {
             clearPending();
@@ -497,8 +671,15 @@ function enable() {
     });
     subscribe(events.GENERATION_STOPPED, generationId => {
         if (typeof generationId === 'string' && generationId) return;
-        clearPending();
-        cycle = null;
+        // A stop button/Esc stop is the person's decision: drop the queue. Stops
+        // raised by other extensions (stream truncation, auto-continue, context
+        // guards) call stopGeneration() directly, and discarding the cycle there
+        // made every later MESSAGE_RECEIVED bail out, so such cards never queued
+        // an automatic rewrite. Keep the cycle armed and let the queue decide.
+        if (userStopRequested) {
+            clearPending();
+            cycle = null;
+        }
         const job = running;
         if (job && !job.cancelled) {
             const draft = stoppedReply(job);
@@ -541,6 +722,14 @@ function enable() {
         }
     });
     $(document).on('input.cxhRewriteComposer change.cxhRewriteComposer', '#send_textarea, #file_form_input', () => ui?.refresh());
+    // Core stops a generation from several places: the stop button and Esc are the
+    // person's decision, while extension-driven aborts call stopGeneration()
+    // directly. Mark intent before core emits GENERATION_STOPPED so the queue is
+    // only dropped for a real user stop.
+    $(document).on('click.cxhRewriteStop', '#mes_stop', () => { userStopRequested = true; });
+    $(document).on('keydown.cxhRewriteStop', event => {
+        if (event.key === 'Escape' && document.getElementById('mes_stop')?.offsetParent) userStopRequested = true;
+    });
     document.addEventListener('visibilitychange', resumeBackgroundWork);
     window.addEventListener('pageshow', resumeBackgroundWork);
     void recoverInterrupted();
@@ -569,9 +758,11 @@ function disable() {
         clearInplacePrompts(job);
         if (job.generating) getContext().stopGeneration();
     }
+    userStopRequested = false;
     const ctx = getContext();
     for (const [type, handler] of subscriptions.splice(0)) ctx.eventSource.removeListener(type, handler);
     $(document).off('.cxhRewriteComposer');
+    $(document).off('.cxhRewriteStop');
     ui?.dispose();
     ui = null;
     showStaging();

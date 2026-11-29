@@ -161,6 +161,29 @@ test('in-place missing transaction after generation does not overwrite newer edi
     assert.deepEqual(f.events, [{ type: 'updated', id: 0 }]);
 });
 
+test('an aborted swipe that already delivered text is kept instead of failing', async () => {
+    // Truncating extensions end the stream with stopGeneration(), which surfaces as
+    // a native swipe failure. The truncated text is still the rewrite result and
+    // must reach the commit step; only an empty abort is a real failure.
+    const f = setupInplace();
+    const job = jobFor(f);
+    await f.context.prepareInplace(job, 'rewrite it');
+    f.ctx.swipe = { to: async () => {
+        f.source.swipe_id++;
+        f.source.swipes.push('rewritten, cut');
+        f.source.mes = 'rewritten, cut';
+        job.nativeStarted = true;
+        job.stopRequested = true;
+        job.stoppedDraft = structuredClone(f.source);
+        console.warn('Swipe failed, Swiping back. Error: aborted');
+    } };
+    const result = await f.context.generateInplace(job);
+    assert.equal(result.mes, 'rewritten, cut');
+    await f.context.commitInplace(job, result);
+    assert.equal(f.source.mes, 'rewritten, cut');
+    assert.equal(f.source.swipes.length, 2);
+});
+
 function setupRevisions() {
     const source = message();
     const feedback = { name: 'User', mes: 'rewrite it', is_user: true, is_system: false,
