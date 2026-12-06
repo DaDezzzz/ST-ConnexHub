@@ -3,13 +3,14 @@ import { getContext } from '../../../../extensions.js';
 import { SWIPE_STATE } from '../../../../constants.js';
 import { hasPendingFileAttachment } from '../../../../chats.js';
 import { getRegexedString, regex_placement } from '../../../regex/engine.js';
+import { clonePlain, chatKey } from '../utils.js';
 import { createRewriteUI } from './ui.js';
 import { resolveManualRewriteConnection } from './routing.js';
 import { backgroundDelay, createBackgroundScheduler, disposeBackgroundDelays } from './background-scheduler.js';
 import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuChat, waitMvuWindow } from './mvu-compat.js';
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
-import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, rememberStoppedFallback } from './revisions.js';
+import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, feedbackIndexOf, rememberStoppedFallback } from './revisions.js';
 
 // The wording is deliberately split into immutable facts, rewrite quality and
 // text clean-up instead of one "check these" list: a single checklist made the
@@ -35,15 +36,19 @@ export const DEFAULT_FEEDBACK = `请重写上一条回复的正文。以下要�
 - 保持场景连续、动作清楚、详略得当。
 直接输出重写后的完整正文，从第一个字起就是正文，不含任何说明、清单或前后对比。`;
 
+const REWRITE_STYLE_HREF = new URL('./ui.css', import.meta.url).href;
+
 let installed = false;
 let ui;
 let cycle;
 let pending;
 let running;
+let arming = false;
+let armingCancelled = false;
 let scheduler;
 let sequence = 0;
-// Set when the stop came from the person (stop button, Esc) rather than from
-// another extension calling stopGeneration() mid-stream.
+// Set in capture phase when the stop came from the person (stop button, Esc)
+// rather than from another extension calling stopGeneration() mid-stream.
 let userStopRequested = false;
 let mvuReadyAt = 0;
 // Cards that truncate their own stream (regex cutoff, context guards, auto
@@ -68,8 +73,12 @@ const settings = () => deps.getSettings();
 const feedbackText = () => [settings().baseFeedback || DEFAULT_FEEDBACK, settings().feedback]
     .filter(text => text && text.trim()).join('\n\n');
 
-function chatKey(ctx = getContext()) {
-    return `${ctx.groupId ?? ''}|${ctx.characterId ?? ''}|${ctx.getCurrentChatId() ?? ''}`;
+function notify(level, message) {
+    globalThis.toastr?.[level]?.(String(message ?? ''), '', { escapeHtml: true });
+}
+
+function currentChatKey(ctx = getContext()) {
+    return chatKey(ctx);
 }
 
 function isSingleChat(ctx) {
@@ -78,6 +87,32 @@ function isSingleChat(ctx) {
 
 function composerBusy() {
     return Boolean(document.getElementById('send_textarea')?.value.trim()) || hasPendingFileAttachment();
+}
+
+function isElementVisible(el) {
+    if (!el) return false;
+    if (typeof globalThis.getComputedStyle === 'function') {
+        const style = globalThis.getComputedStyle(el);
+        if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) {
+            return false;
+        }
+    } else if (el.style?.display === 'none' || el.style?.visibility === 'hidden') {
+        return false;
+    }
+    if (typeof el.getBoundingClientRect === 'function') {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+    }
+    return Boolean(el.offsetParent);
+}
+
+function onStopClickCapture(event) {
+    if (event.target?.closest?.('#mes_stop')) userStopRequested = true;
+}
+
+function onStopKeydownCapture(event) {
+    if (event.key !== 'Escape') return;
+    if (isElementVisible(document.getElementById('mes_stop'))) userStopRequested = true;
 }
 
 /**
@@ -148,7 +183,7 @@ function matches(attempt, ctx = getContext(), checkText = true) {
     // sanitiser extensions rebuild the message object (MESSAGE_UPDATED) while the
     // rewrite is queued, which used to invalidate an otherwise valid attempt.
     const message = ctx.chat[attempt.index];
-    return chatKey(ctx) === attempt.key && isSingleChat(ctx)
+    return currentChatKey(ctx) === attempt.key && isSingleChat(ctx)
         && Boolean(message) && !message.is_user && !message.is_system
         && (message.swipe_id ?? 0) === attempt.swipeId && (!checkText || message.mes === attempt.text);
 }
@@ -183,7 +218,7 @@ const isTailEntry = message => Boolean(message) && !message.is_user
  * notices), and a strict "last entry" rule then silently skipped the rewrite.
  * A user message still ends the search: the person has already moved on.
  */
-function replyCandidate(ctx = getContext(), key = chatKey(ctx)) {
+function replyCandidate(ctx = getContext(), key = currentChatKey(ctx)) {
     if (!isSingleChat(ctx)) return null;
     for (let index = ctx.chat.length - 1; index >= 0; index--) {
         const message = ctx.chat[index];
@@ -196,18 +231,18 @@ function replyCandidate(ctx = getContext(), key = chatKey(ctx)) {
 
 function view() {
     const ctx = getContext();
-    const reply = running && chatKey(ctx) === running.key && ctx.chat[running.index] === running.source
+    const reply = running && currentChatKey(ctx) === running.key && ctx.chat[running.index] === running.source
         ? liveReply(running) ?? { ...running.attempt, message: running.source, preview: !running.cancelled }
         : latestReply(ctx);
     const saved = reply?.message.extra?.[REVISION];
     const blocker = rewriteBlocker(ctx);
     return {
-        reply, link: running ? null : versionLink(reply), status, busy: Boolean(running),
+        reply, link: running ? null : versionLink(reply), status, busy: Boolean(running || arming),
         cancelled: Boolean(running?.cancelled), stopping: Boolean(running?.stopRequested),
         stopped: Boolean(saved?.stopped), networkLabelAtStart: running?.networkLabelAtStart,
         receiving: Boolean(running?.generating && !running.generationFinished && !running.replyReceived
             && !running.stopRequested && !running.cancelled),
-        canBrowse: Boolean(running && !running.cancelled && chatKey(ctx) === running.key
+        canBrowse: Boolean(running && !running.cancelled && currentChatKey(ctx) === running.key
             && ctx.chat[running.index] === running.source),
         idle: !blocker, blocker, composerBusy: composerBusy(), timing: running?.timing ?? saved?.timing,
     };
@@ -219,7 +254,7 @@ async function openVersions() {
     try {
         const { openReadOnlySwipePicker } = await import('../../../../swipe-picker.js');
         if (typeof openReadOnlySwipePicker !== 'function') {
-            globalThis.toastr?.info('当前酒馆版本未提供生成期间的原生版本记录。');
+            notify('info', '当前酒馆版本未提供生成期间的原生版本记录。');
             return;
         }
         if (!sameJob(job) || getContext().chat[job.index] !== job.source) return;
@@ -228,12 +263,12 @@ async function openVersions() {
         await openReadOnlySwipePicker(job.index, { ...job.original, swipes, swipe_id: job.attempt.swipeId }, { depth: 0 });
     } catch (error) {
         console.warn('[ConnexHub rewrite] Opening version history', error);
-        globalThis.toastr?.warning('未能打开原生版本记录。');
+        notify('warning', '未能打开原生版本记录。');
     }
 }
 
 function manualRewrite(attempt) {
-    if (!attempt || running) return;
+    if (!attempt || running || arming) return;
     const ctx = getContext();
     const reply = latestReply(ctx);
     if (!reply || !matches(attempt, ctx, false) || !isIdle(ctx) || composerBusy()) {
@@ -246,12 +281,12 @@ function manualRewrite(attempt) {
 }
 
 async function jump(attempt, target) {
-    if (!attempt || running || !isIdle() || !matches(attempt)) return;
+    if (!attempt || running || arming || !isIdle() || !matches(attempt)) return;
     clearPending();
     try { await jumpVersion(attempt, target); }
     catch (error) {
         console.error('[ConnexHub rewrite] Version switch', error);
-        globalThis.toastr?.warning('版本切换未完成，请等保存结束后重试。');
+        notify('warning', '版本切换未完成，请等保存结束后重试。');
     } finally { ui?.refresh(); }
 }
 
@@ -262,7 +297,7 @@ function subscribe(type, handler) {
 }
 
 function queue() {
-    if (!installed || !settings().auto || !pending || running) return;
+    if (!installed || !settings().auto || !pending || running || arming) return;
     scheduler?.request();
 }
 
@@ -284,7 +319,7 @@ function autoRewriteNotBefore(attempt) {
  * only when the candidate really changed, so double arming is harmless.
  */
 function armReply(type) {
-    if (running || !settings().auto || !cycle?.eligible || cycle.attempted) return;
+    if (running || arming || !settings().auto || !cycle?.eligible || cycle.attempted) return;
     // Quiet/impersonate generations never produce a chat reply of their own.
     if (type === 'first_message' || type === 'quiet' || type === 'impersonate') return;
     const ctx = getContext();
@@ -292,20 +327,22 @@ function armReply(type) {
     if (!reply) return;
     if (pending && pending.key === reply.key && pending.index === reply.index
         && pending.swipeId === reply.swipeId && pending.text === reply.text) return;
-    // A processor left stopped/finished by an extension-side abort must not block
-    // the queue; only a live generation or an aborted read that still has content
-    // pending is a real reason to wait.
-    // Rewriting before the card's own truncation finaliser has run would copy the
-    // pre-truncation text; the rewrite would then carry a half-written tail.
-    pending = { cycleId: cycle.id, key: reply.key, index: reply.index, message: reply.message,
-        text: reply.text, swipeId: reply.swipeId, queuedAt: Date.now() };
+    pending = {
+        cycleId: cycle.id,
+        key: reply.key,
+        index: reply.index,
+        message: reply.message,
+        text: reply.text,
+        swipeId: reply.swipeId,
+        queuedAt: Date.now(),
+    };
     cycle.notice ??= beginNotice();
     if (Date.now() < autoRewriteNotBefore(pending)) { scheduler?.retry(TEXT_SETTLE_MS); return; }
     queue();
 }
 
 function drainQueue() {
-    if (!installed || !settings().auto || !pending || running) return;
+    if (!installed || !settings().auto || !pending || running || arming) return;
     const attempt = pending;
     const ctx = getContext();
     if (!cycle || cycle.id !== attempt.cycleId || cycle.attempted || !matches(attempt, ctx, false)) {
@@ -324,7 +361,9 @@ function drainQueue() {
         scheduler?.retry(Math.max(200, Math.min(TEXT_SETTLE_MS, notBefore - Date.now())));
         return;
     }
-    attempt.text = attempt.message.mes;
+    // Refresh message reference in case a Sanitiser extension rebuilt ctx.chat[index].
+    attempt.message = ctx.chat[attempt.index];
+    attempt.text = attempt.message?.mes;
     if (!attempt.text?.trim() || attempt.text.trim() === '...') { clearPending(); return; }
     cycle.attempted = true;
     const notice = cycle.notice;
@@ -334,14 +373,15 @@ function drainQueue() {
 }
 
 function sameJob(job) {
-    return installed && running === job && !job.cancelled && chatKey() === job.key;
+    return installed && running === job && !job.cancelled && currentChatKey() === job.key;
 }
 
 function stoppedReply(job) {
     if (job.inplace) return getInplaceReply(job);
     if (!ownsTail(job)) return null;
     const ctx = getContext();
-    for (let index = ctx.chat.length - 1; index > job.index + 1; index--) {
+    const fbIndex = feedbackIndexOf(job, ctx);
+    for (let index = ctx.chat.length - 1; index > fbIndex; index--) {
         const message = ctx.chat[index];
         if (!message.is_user && !message.is_system && message.mes?.trim() && message.mes.trim() !== '...') return message;
     }
@@ -371,69 +411,84 @@ function appendFeedback(ctx, text, job) {
 }
 
 async function rewrite(attempt, automatic = true, notice = null) {
-    if (running) { notice?.finish(false); return; }
-    const ctx = getContext();
+    if (running || arming) { notice?.finish(false); return; }
+    const initialCtx = getContext();
     const feedback = feedbackText();
     if (!feedback) { notice?.finish(false); setStatus('当前没有可用的修改意见'); return; }
-    if (!matches(attempt, ctx) || !isIdle(ctx) || composerBusy()) { notice?.finish(false); return; }
+    if (!matches(attempt, initialCtx) || !isIdle(initialCtx) || composerBusy()) { notice?.finish(false); return; }
 
-    let route;
+    let resolved;
     try {
-        route = deps.beginRoute(resolveManualRewriteConnection(deps.getConnections(), deps.getMainConnectionId(), settings()));
+        resolved = resolveManualRewriteConnection(deps.getConnections(), deps.getMainConnectionId(), settings());
     } catch (error) {
         notice?.finish(false);
         setStatus(error.message);
-        globalThis.toastr?.warning(error.message);
+        notify('warning', error.message);
         ui?.refresh();
         return;
     }
 
-    const now = Date.now();
-    const firstStarted = Date.parse(attempt.message.gen_started);
-    // Snapshot the turn only after the card finished editing it, otherwise the
-    // rewrite is generated from a half-truncated draft and the restored original
-    // would lose the appended closing tags. A single wait covers both gates: the
-    // card's settle window (refreshed by every post-stream edit) and, for an
-    // automatic rewrite, its deliberate pause after queueing. Manual rewrites only
-    // observe the settle window, so the pen never waits for the automatic delay.
-    // Recompute the gate on every pass: a finaliser appending its closing tags
-    // pushes the settle window further out, so a value captured once would let the
-    // loop exit on the stale deadline and snapshot a half-finished reply.
-    const readyAt = () => (automatic ? autoRewriteNotBefore(attempt) : textSettledAt);
-    if (Date.now() < readyAt()) setStatus('等待截断收尾');
-    // Loop rather than one delay: the finaliser may append its closing tags in
-    // more than one pass, and each pass extends the window.
-    for (let guard = 0; Date.now() < readyAt() && guard < 20; guard++) {
-        await backgroundDelay(Math.max(50, readyAt() - Date.now()));
-        if (!matches(attempt, getContext(), false)) {
+    // Hold a lightweight re-entrancy lock across the async settle wait before arming
+    // any route or mutating oai_settings, so early exits can never leak armedRewriteId.
+    arming = true;
+    armingCancelled = false;
+    let job = null;
+    try {
+        const readyAt = () => (automatic ? autoRewriteNotBefore(attempt) : textSettledAt);
+        if (Date.now() < readyAt()) setStatus('等待截断收尾');
+        for (let guard = 0; Date.now() < readyAt() && guard < 20; guard++) {
+            await backgroundDelay(Math.max(50, readyAt() - Date.now()));
+            if (!installed || armingCancelled || !matches(attempt, getContext(), false)) {
+                notice?.finish(false);
+                setStatus('等待期间回复已变化');
+                return;
+            }
+        }
+        const ctx = getContext();
+        if (!installed || armingCancelled || !matches(attempt, ctx, false) || !isIdle(ctx) || composerBusy()) {
             notice?.finish(false);
-            setStatus('等待期间回复已变化');
             return;
         }
+        // Refresh attempt.message from ctx.chat so Sanitiser-rebuilt message objects are used.
+        attempt.message = ctx.chat[attempt.index];
+        attempt.text = attempt.message?.mes;
+        if (!attempt.text?.trim() || attempt.text.trim() === '...') { notice?.finish(false); return; }
+
+        const now = Date.now();
+        const firstStarted = Date.parse(attempt.message.gen_started);
+        const jobId = globalThis.crypto?.randomUUID?.() || `${now}-${Math.random().toString(36).slice(2)}`;
+        job = {
+            id: jobId,
+            key: attempt.key,
+            index: attempt.index,
+            attempt,
+            source: attempt.message,
+            original: clonePlain(attempt.message),
+            prefix: ctx.chat.slice(0, attempt.index),
+            // Tail entries that belong to the card rather than to the reply (rendered
+            // panels, tool results, inserted notices) are set aside while the rewrite
+            // runs and put back unchanged after commit or rollback.
+            tail: ctx.chat.slice(attempt.index + 1).filter(isTailEntry),
+            cancelled: false,
+            generating: false,
+            automatic,
+            notice: notice ?? beginNotice(),
+            route: null,
+            resolved,
+            timing: { startedAt: automatic && Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now, rewriteStartedAt: now },
+        };
+        running = job;
+    } finally {
+        arming = false;
     }
-    // Re-read the turn: the finaliser may have appended its closing tags while
-    // this job was waiting, and the snapshot below must contain them.
-    attempt.text = attempt.message.mes;
-    if (!attempt.text?.trim() || attempt.text.trim() === '...') { notice?.finish(false); return; }
-    const job = {
-        id: route.id,
-        key: attempt.key, index: attempt.index, attempt, source: attempt.message,
-        original: structuredClone(attempt.message), prefix: ctx.chat.slice(0, attempt.index),
-        // Tail entries that belong to the card rather than to the reply (rendered
-        // panels, tool results, inserted notices) are set aside while the rewrite
-        // runs and put back unchanged after the new version is committed.
-        tail: ctx.chat.slice(attempt.index + 1).filter(isTailEntry),
-        cancelled: false, generating: false, automatic, notice: notice ?? beginNotice(), route,
-        timing: { startedAt: automatic && Number.isFinite(firstStarted) ? Math.min(firstStarted, now) : now, rewriteStartedAt: now },
-    };
-    route.automatic = automatic;
-    running = job;
+
     // The rewrite request itself is a generation; any earlier stop marker no longer
     // belongs to the turn under evaluation.
     userStopRequested = false;
     job.phase = 'prepare';
     setStatus('正在准备重写');
     try {
+        const ctx = getContext();
         if (settings().mvu) prepareMvu(job);
         const instruction = feedback + (job.mvu ? mvuFeedback : '');
         if (canRewriteInplace()) {
@@ -459,14 +514,29 @@ async function rewrite(attempt, automatic = true, notice = null) {
                 && (job.inplace ? ownsInplace(job) : getContext().chat.at(-1) === job.feedback));
             if (composerBusy()) throw new Error('输入框中出现了新草稿或附件，本次重写已停止');
         }
+        if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
+
+        // Arm the rewrite route ONLY after prepare & waitMvuWindow complete, right
+        // before triggering the actual generation call, and release immediately when
+        // generation returns so commit/MVU/event broadcasts cannot hijack other requests.
+        const route = deps.beginRoute({ ...resolved, automatic });
+        route.automatic = automatic;
+        job.route = route;
+        const diagnosticId = route.id || job.id;
+        const routeConnName = route.conn?.name || '(未命名)';
+        const routeModel = route.model ?? resolved.model;
+
         job.networkLabelAtStart = document.querySelector('#generation_network_status > [role="status"]');
         job.phase = 'request';
         job.generating = true;
-        setStatus(`${automatic ? '正在自动重写' : '正在重写'} · ${job.route.label}`);
+        setStatus(`${automatic ? '正在自动重写' : '正在重写'} · ${route.label}`);
         // Diagnostics must never abort a rewrite: beginRoute() only guarantees { id, label, release }.
         deps.recordDiagnostic({
-            rewriteId: job.id, outcome: 'pending', automatic,
-            connectionName: route.conn?.name || '(未命名)', model: route.model ?? job.route?.model,
+            rewriteId: diagnosticId,
+            outcome: 'pending',
+            automatic,
+            connectionName: routeConnName,
+            model: routeModel,
         });
         let last;
         try {
@@ -476,19 +546,20 @@ async function rewrite(attempt, automatic = true, notice = null) {
             if (!job.stopRequested || !job.stoppedDraft || !sameJob(job)) throw error;
         } finally {
             job.generationFinished = true;
+            // Release route window immediately after generation completes so commit-phase
+            // MVU analysis or event listeners can never be hijacked by armedRewriteId.
+            job.route?.release();
         }
         if (job.stopRequested && job.stoppedDraft) last = job.stoppedDraft;
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
         if (!last || (!job.inplace && last === job.source) || last.is_user || last.is_system
             || !last.mes?.trim() || last.mes.trim() === '...') throw new Error('未收到可用的重写正文');
         job.phase = 'commit';
-        if (!job.stopRequested) setStatus(job.mvu ? '正在整理重写稿的 MVU 变量' : '正在保存重写稿');
+        if (!job.userStopRequested) setStatus(job.mvu ? '正在整理重写稿的 MVU 变量' : '正在保存重写稿');
         // The rewrite reply is truncated by the same card rule, so its closing
         // tags are appended after the stream ends. Wait for that edit before the
         // text is copied into the swipe, or the committed version keeps a cut tail.
         if (Date.now() < textSettledAt) setStatus('等待截断收尾');
-        // Loop instead of a single delay: the finaliser may append its closing
-        // tags in more than one pass, and each pass refreshes textSettledAt.
         for (let guard = 0; Date.now() < textSettledAt && guard < 20; guard++) {
             await backgroundDelay(Math.max(50, textSettledAt - Date.now()));
             if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
@@ -504,39 +575,46 @@ async function rewrite(attempt, automatic = true, notice = null) {
         if (job.inplace) await commitInplace(job, last);
         else await collapse(job, last);
         job.completed = true;
+        const userStopped = Boolean(job.userStopRequested);
         deps.recordDiagnostic({
-            rewriteId: job.id, outcome: job.stopRequested ? 'stopped' : 'completed', automatic,
-            connectionName: route.conn?.name || '(未命名)', model: route.model ?? job.route?.model,
+            rewriteId: diagnosticId,
+            outcome: userStopped ? 'stopped' : 'completed',
+            automatic,
+            connectionName: routeConnName,
+            model: routeModel,
         });
-        setStatus(job.stopRequested ? '已停止，当前重写稿已保留，原稿仍在上一版' : '重写已完成，原稿已保存为上一版');
-        if (job.mvuPending) globalThis.toastr?.info('重写稿已保留；变量尚未解析完成，暂沿用本轮初始状态，请在正文完整后重新解析变量。');
+        setStatus(userStopped ? '已停止，当前重写稿已保留，原稿仍在上一版' : '重写已完成，原稿已保存为上一版');
+        if (job.mvuPending) notify('info', '重写稿已保留；变量尚未解析完成，暂沿用本轮初始状态，请在正文完整后重新解析变量。');
     } catch (error) {
         console.error(`[ConnexHub rewrite] ${job.phase || 'unknown'} failed`, error);
         job.timing.finishedAt ??= Date.now();
         if (!job.settled && job.stopRequested && job.stoppedDraft && sameJob(job)) {
             setStatus('已停止，重写稿已保留，收尾未完成；请保留正文并刷新恢复');
-            globalThis.toastr?.warning(status);
+            notify('warning', status);
         } else if (!job.settled) {
             const restored = await (job.inplace ? restoreInplace(job) : restore(job))
                 .catch(cleanupError => { console.error('[ConnexHub rewrite] Cleanup', cleanupError); return false; });
-            if (installed && chatKey() === job.key) {
+            if (installed && currentChatKey() === job.key) {
                 setStatus(restored ? job.cancelled ? '重写已取消，原稿已恢复' : '重写未完成，原稿已保留'
                     : '聊天已变化，保留记录供检查，未覆盖新内容');
-                if (!job.cancelled) globalThis.toastr?.warning(`${status}：${error.message}`);
+                if (!job.cancelled) notify('warning', `${status}：${error.message}`);
             }
-        } else if (installed && chatKey() === job.key) {
+        } else if (installed && currentChatKey() === job.key) {
             setStatus('回复版本已保留，保存或界面更新未完成');
-            globalThis.toastr?.warning(status);
+            notify('warning', status);
         }
         deps.recordDiagnostic({
-            rewriteId: job.id, outcome: job.cancelled ? 'cancelled' : 'failed', automatic,
+            rewriteId: job.route?.id || job.id,
+            outcome: job.cancelled ? 'cancelled' : 'failed',
+            automatic,
             error,
-            connectionName: route.conn?.name || '(未命名)', model: route.model,
+            connectionName: job.route?.conn?.name || resolved?.conn?.name || '(未命名)',
+            model: job.route?.model ?? resolved?.model,
         });
     } finally {
         clearInplacePrompts(job);
         job.route?.release();
-        job.notice?.finish(Boolean(job.completed && !job.cancelled && !job.stopRequested));
+        job.notice?.finish(Boolean(job.completed && !job.cancelled && !job.userStopRequested));
         showStaging();
         if (running === job) running = null;
         ui?.sync();
@@ -545,7 +623,7 @@ async function rewrite(attempt, automatic = true, notice = null) {
 }
 
 async function recoverInterrupted() {
-    if (!installed || running || !isIdle()) return;
+    if (!installed || running || arming || !isIdle()) return;
     try {
         const inplace = await recoverInplace();
         const recovered = inplace || await recover();
@@ -566,16 +644,23 @@ function enable() {
         const link = document.createElement('link');
         link.rel = 'stylesheet';
         link.dataset.cxhRewriteStyle = '1';
-        link.href = '/scripts/extensions/third-party/ST-ConnexHub/rewrite/ui.css';
+        link.href = REWRITE_STYLE_HREF;
         document.head.append(link);
     }
     installed = true;
     scheduler = createBackgroundScheduler(drainQueue);
     const { eventTypes: events } = getContext();
     ui = createRewriteUI({
-        getSettings: settings, getView: view, onVersions: openVersions, onRewrite: manualRewrite, onJump: jump,
-        getConnections: deps.getConnections, getActiveConnection: deps.getActiveConnection,
-        defaultFeedback: DEFAULT_FEEDBACK, onMutation: () => markStaging(running),
+        getSettings: settings,
+        getView: view,
+        onVersions: openVersions,
+        onRewrite: manualRewrite,
+        onJump: jump,
+        getConnections: deps.getConnections,
+        getActiveConnection: deps.getActiveConnection,
+        onConnectionChange: deps.onConnectionChange,
+        defaultFeedback: DEFAULT_FEEDBACK,
+        onMutation: () => markStaging(running),
         onSettings: value => { Object.assign(settings(), value); deps.save(); ui?.sync(); ui?.refresh(); },
         onAuto: value => {
             settings().auto = value;
@@ -595,14 +680,28 @@ function enable() {
     }
     subscribe(events.GENERATION_STARTED, (type, options, dryRun) => {
         if (dryRun) return;
-        if (settings().mvu && mvuBusy()) { if (running?.inplace) clearInplacePrompts(running); return; }
+        if (settings().mvu && mvuBusy()) {
+            if (running?.inplace) clearInplacePrompts(running);
+            if (running) {
+                running.quietSuspended = true;
+                running.route?.suspend?.();
+            }
+            return;
+        }
         if (running) {
+            if (type === 'quiet') {
+                if (running.inplace) clearInplacePrompts(running);
+                running.quietSuspended = true;
+                running.route?.suspend?.();
+                return;
+            }
             if (running.inplace) {
-                if (type === 'quiet') { clearInplacePrompts(running); return; }
                 const rootSwipe = running.awaitingNativeSwipe && !running.nativeStarted && type === 'swipe';
                 const toolContinuation = running.nativeStarted && type === 'normal' && ownsInplace(running)
                     && getContext().chat.slice(running.index + 1).some(m => Array.isArray(m.extra?.tool_invocations));
                 if (rootSwipe || toolContinuation) {
+                    running.quietSuspended = false;
+                    running.route?.resume?.();
                     running.replyReceived = false;
                     running.nativeStarted = true;
                     updateInplacePrompts(running, type);
@@ -612,6 +711,8 @@ function enable() {
             if (!running.generating || !options?.automatic_trigger) {
                 running.cancelled = true;
                 running.timing.finishedAt ??= Date.now();
+                clearInplacePrompts(running);
+                running.route?.release();
                 setStatus('已由其他生成流程接管');
             }
             return;
@@ -625,7 +726,9 @@ function enable() {
         }
         if (pending) clearPending();
         cycle = {
-            id: ++sequence, key: chatKey(), attempted: false,
+            id: ++sequence,
+            key: currentChatKey(),
+            attempted: false,
             eligible: [undefined, 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(getContext()),
         };
         userStopRequested = false;
@@ -646,6 +749,13 @@ function enable() {
         armReply(type);
     });
     subscribe(events.GENERATION_ENDED, () => {
+        if (running?.quietSuspended) {
+            running.quietSuspended = false;
+            if (!running.cancelled && running.generating && !running.generationFinished) {
+                running.route?.resume?.();
+            }
+            return;
+        }
         if (!running) mvuReadyAt = Date.now() + 3100;
         textSettledAt = Math.max(textSettledAt, Date.now() + TEXT_SETTLE_MS);
         ui?.refresh();
@@ -673,12 +783,22 @@ function enable() {
     });
     subscribe(events.GENERATION_STOPPED, generationId => {
         if (typeof generationId === 'string' && generationId) return;
+        const isUserStop = userStopRequested;
+        // Consume and immediately reset so a real user stop can never taint later stops.
+        userStopRequested = false;
+        if (running?.quietSuspended && !isUserStop) {
+            running.quietSuspended = false;
+            if (!running.cancelled && running.generating && !running.generationFinished) {
+                running.route?.resume?.();
+            }
+            return;
+        }
         // A stop button/Esc stop is the person's decision: drop the queue. Stops
         // raised by other extensions (stream truncation, auto-continue, context
         // guards) call stopGeneration() directly, and discarding the cycle there
         // made every later MESSAGE_RECEIVED bail out, so such cards never queued
         // an automatic rewrite. Keep the cycle armed and let the queue decide.
-        if (userStopRequested) {
+        if (isUserStop) {
             clearPending();
             cycle = null;
         }
@@ -686,11 +806,12 @@ function enable() {
         if (job && !job.cancelled) {
             const draft = stoppedReply(job);
             job.timing.finishedAt ??= Date.now();
+            job.userStopRequested = isUserStop;
             if (draft || job.settled) {
                 job.stopRequested = true;
                 if (draft && !job.settled) {
                     job.stoppedIndex = getContext().chat.indexOf(draft);
-                    job.stoppedDraft = structuredClone(draft);
+                    job.stoppedDraft = clonePlain(draft);
                     if (job.inplace) rememberStoppedInplace(job);
                     else rememberStoppedFallback(job);
                     clearInplacePrompts(job);
@@ -699,7 +820,8 @@ function enable() {
             } else job.cancelled = true;
         }
         markStaging(running);
-        setStatus(job?.stopRequested ? '已停止接收，正在保存当前重写稿'
+        setStatus(job?.stopRequested
+            ? (isUserStop ? '已停止接收，正在保存当前重写稿' : '正在保存截断后的重写稿')
             : running ? '未收到重写正文，正在恢复原稿' : '已停止生成');
     });
     for (const type of [events.CHAT_CHANGED, events.MAIN_API_CHANGED, events.OAI_PRESET_CHANGED_BEFORE,
@@ -707,7 +829,19 @@ function enable() {
         subscribe(type, () => {
             clearPending();
             cycle = null;
-            if (running) { running.cancelled = true; running.timing.finishedAt ??= Date.now(); }
+            if (arming) {
+                armingCancelled = true;
+                disposeBackgroundDelays();
+            }
+            if (running) {
+                running.cancelled = true;
+                running.timing.finishedAt ??= Date.now();
+                // Immediately clear in-place prompts and release route so Chat A's draft
+                // or rewrite route can never leak into Chat B before async cleanup finishes.
+                clearInplacePrompts(running);
+                running.route?.release();
+                disposeBackgroundDelays();
+            }
             setStatus('上下文已切换，等待下一次生成');
             ui?.sync();
             void recoverInterrupted();
@@ -720,18 +854,16 @@ function enable() {
         if (running && getContext().chat[Number(id)] !== running.feedback) {
             running.cancelled = true;
             running.timing.finishedAt ??= Date.now();
+            clearInplacePrompts(running);
+            running.route?.release();
             showStaging();
         }
     });
     $(document).on('input.cxhRewriteComposer change.cxhRewriteComposer', '#send_textarea, #file_form_input', () => ui?.refresh());
-    // Core stops a generation from several places: the stop button and Esc are the
-    // person's decision, while extension-driven aborts call stopGeneration()
-    // directly. Mark intent before core emits GENERATION_STOPPED so the queue is
-    // only dropped for a real user stop.
-    $(document).on('click.cxhRewriteStop', '#mes_stop', () => { userStopRequested = true; });
-    $(document).on('keydown.cxhRewriteStop', event => {
-        if (event.key === 'Escape' && document.getElementById('mes_stop')?.offsetParent) userStopRequested = true;
-    });
+    // Capture phase ensures userStopRequested is armed BEFORE SillyTavern's own
+    // #mes_stop / Esc handlers invoke stopGeneration() and emit GENERATION_STOPPED.
+    document.addEventListener('click', onStopClickCapture, true);
+    document.addEventListener('keydown', onStopKeydownCapture, true);
     document.addEventListener('visibilitychange', resumeBackgroundWork);
     window.addEventListener('pageshow', resumeBackgroundWork);
     void recoverInterrupted();
@@ -747,24 +879,29 @@ function resumeBackgroundWork() {
 
 function disable() {
     installed = false;
+    arming = false;
+    armingCancelled = true;
     clearPending();
     cycle = null;
     scheduler?.dispose();
     scheduler = null;
     disposeBackgroundDelays();
+    document.removeEventListener('click', onStopClickCapture, true);
+    document.removeEventListener('keydown', onStopKeydownCapture, true);
     document.removeEventListener('visibilitychange', resumeBackgroundWork);
     window.removeEventListener('pageshow', resumeBackgroundWork);
     const job = running;
     if (job) {
         job.cancelled = true;
         clearInplacePrompts(job);
+        job.route?.release();
         if (job.generating) getContext().stopGeneration();
     }
     userStopRequested = false;
     const ctx = getContext();
     for (const [type, handler] of subscriptions.splice(0)) ctx.eventSource.removeListener(type, handler);
     $(document).off('.cxhRewriteComposer');
-    $(document).off('.cxhRewriteStop');
+    document.querySelectorAll?.('link[data-cxh-rewrite-style]').forEach(el => el.remove());
     ui?.dispose();
     ui = null;
     showStaging();

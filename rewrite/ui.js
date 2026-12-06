@@ -1,33 +1,65 @@
 export function createRewriteUI({ getSettings, getView, getConnections, getActiveConnection,
-    defaultFeedback, onSettings, onAuto, onRewrite, onJump, onVersions, onMutation }) {
-    let bar, observer, frame, clock, shown;
+    defaultFeedback, onSettings, onAuto, onConnectionChange, onRewrite, onJump, onVersions, onMutation }) {
+    let bar;
+    let observer;
+    let frame;
+    let clock;
+    let shown;
     let disposed = false;
+    let lastOptionSignature = null;
+    const cleanups = [];
+
+    const bindControl = (id, eventType, handler) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const boundKey = `cxhBound_${eventType}`;
+        el.dataset ??= {};
+        if (el.dataset[boundKey]) return;
+        el.dataset[boundKey] = '1';
+        el.addEventListener(eventType, handler);
+        cleanups.push(() => {
+            el.removeEventListener?.(eventType, handler);
+            if (el.dataset) delete el.dataset[boundKey];
+        });
+    };
+
     const refresh = () => {
         if (disposed || frame || document.hidden) return;
         frame = requestAnimationFrame(() => { frame = null; render(); });
     };
+
     const sync = () => {
         const settings = getSettings();
+        const conns = getConnections();
         const select = document.getElementById('cxh_rewrite_connection');
-        const selectedBefore = select?.value;
         if (select) {
-            const current = select.value;
-            select.replaceChildren(new Option('与首轮相同', ''),
-                ...getConnections().map(conn => new Option(conn.name || '(未命名)', conn.id)));
-            const saved = getConnections().some(conn => conn.id === settings.connectionId);
-            select.value = saved ? settings.connectionId : '';
-            if (!select.value && current && !settings.connectionId
-                && getConnections().some(conn => conn.id === current)) select.value = current;
-            if (selectedBefore !== select.value) select.dispatchEvent(new Event('change', { bubbles: true }));
+            const optionSignature = conns.map(conn => `${conn.id}\0${conn.name || '(未命名)'}`).join('\n');
+            const optionCount = select.options?.length ?? 0;
+            // Rebuild <option> nodes ONLY when the connection list actually changes so
+            // periodic refreshes or chat mutations never dismiss an open native dropdown.
+            if (optionSignature !== lastOptionSignature || optionCount === 0) {
+                select.replaceChildren(
+                    new Option('与首轮相同', ''),
+                    ...conns.map(conn => new Option(conn.name || '(未命名)', conn.id)),
+                );
+                lastOptionSignature = optionSignature;
+            }
+            const hasSaved = Boolean(settings.connectionId) && conns.some(conn => conn.id === settings.connectionId);
+            const desired = hasSaved ? settings.connectionId : '';
+            if (document.activeElement !== select || !hasSaved) {
+                if (select.value !== desired) select.value = desired;
+            }
         }
         const model = document.getElementById('cxh_rewrite_model');
         if (model && document.activeElement !== model) model.value = settings.model;
         for (const [id, value] of [['cxh_rewrite_auto', settings.auto], ['cxh_rewrite_mvu', settings.mvu]]) {
             const input = document.getElementById(id);
-            if (input) input.checked = value;
+            if (input) input.checked = Boolean(value);
         }
-        for (const [id, value, fallback] of [['cxh_rewrite_base', settings.baseFeedback, defaultFeedback],
-            ['cxh_rewrite_feedback', settings.feedback, '']]) {
+        for (const [id, value, fallback] of [
+            ['cxh_rewrite_base', settings.baseFeedback, defaultFeedback],
+            ['cxh_rewrite_feedback', settings.feedback, ''],
+        ]) {
             const input = document.getElementById(id);
             if (input && document.activeElement !== input) input.value = value || fallback;
         }
@@ -35,12 +67,20 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
         if (status) status.textContent = getView().status;
         const hint = document.getElementById('cxh_rewrite_route_hint');
         if (hint) {
-            const active = getActiveConnection();
-            hint.textContent = active
-                ? `首轮当前连接：${active.name || '(未命名)'} · ${settings.connectionId ? '重写使用独立连接' : '重写沿用首轮'}`
-                : '首轮尚未选择连接，请先在上方选择并保存';
+            const mainConn = getActiveConnection();
+            if (!mainConn) {
+                hint.textContent = '首轮尚未选择连接，请先在上方选择并保存';
+            } else if (settings.connectionId) {
+                const rewriteConn = conns.find(conn => conn.id === settings.connectionId);
+                hint.textContent = rewriteConn
+                    ? `首轮当前连接：${mainConn.name || '(未命名)'} · 重写使用独立连接（${rewriteConn.name || '(未命名)'}）`
+                    : `首轮当前连接：${mainConn.name || '(未命名)'} · 重写连接已失效，请重新选择`;
+            } else {
+                hint.textContent = `首轮当前连接：${mainConn.name || '(未命名)'} · 重写沿用首轮`;
+            }
         }
     };
+
     function makeBar() {
         const root = document.createElement('div');
         root.className = 'cxh-rewrite-bar';
@@ -52,6 +92,7 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
             ? void onVersions() : onJump(shown?.reply, shown?.link?.target));
         return root;
     }
+
     function render() {
         if (disposed) return;
         const view = shown = getView();
@@ -79,17 +120,39 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
         if (view.busy && !clock) clock = setInterval(refresh, 1000);
         if (!view.busy && clock) { clearInterval(clock); clock = null; }
     }
+
     function install() {
-        const auto = document.getElementById('cxh_rewrite_auto');
-        if (auto && !auto.dataset?.cxhBound) {
-            auto.dataset ??= {};
-            auto.dataset.cxhBound = '1';
-            auto.addEventListener('change', () => {
-                if (typeof onAuto === 'function') onAuto(auto.checked);
-                else onSettings?.({ auto: auto.checked });
-                refresh();
-            });
-        }
+        // Unified binding of all #cxh_rewrite_* settings controls (single source of truth).
+        bindControl('cxh_rewrite_auto', 'change', event => {
+            const checked = Boolean(event?.target?.checked ?? document.getElementById('cxh_rewrite_auto')?.checked);
+            if (typeof onAuto === 'function') onAuto(checked);
+            else onSettings?.({ auto: checked });
+            refresh();
+        });
+        bindControl('cxh_rewrite_mvu', 'change', event => {
+            const checked = Boolean(event?.target?.checked ?? document.getElementById('cxh_rewrite_mvu')?.checked);
+            onSettings?.({ mvu: checked });
+        });
+        bindControl('cxh_rewrite_connection', 'change', event => {
+            const value = String(event?.target?.value ?? document.getElementById('cxh_rewrite_connection')?.value ?? '');
+            onSettings?.({ connectionId: value });
+            onConnectionChange?.(value);
+        });
+        const saveModelValue = event => {
+            const value = String(event?.target?.value ?? document.getElementById('cxh_rewrite_model')?.value ?? '').trim();
+            onSettings?.({ model: value });
+        };
+        bindControl('cxh_rewrite_model', 'change', saveModelValue);
+        bindControl('cxh_rewrite_model', 'focusout', saveModelValue);
+        bindControl('cxh_rewrite_base', 'change', event => {
+            const value = String(event?.target?.value ?? document.getElementById('cxh_rewrite_base')?.value ?? '');
+            onSettings?.({ baseFeedback: value });
+        });
+        bindControl('cxh_rewrite_feedback', 'change', event => {
+            const value = String(event?.target?.value ?? document.getElementById('cxh_rewrite_feedback')?.value ?? '');
+            onSettings?.({ feedback: value });
+        });
+
         const chat = document.getElementById('chat');
         if (!observer && chat) {
             observer = new MutationObserver(() => { onMutation(); refresh(); });
@@ -98,14 +161,22 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
         sync();
         refresh();
     }
+
     return {
-        install, refresh, sync,
+        install,
+        refresh,
+        sync,
         dispose() {
             disposed = true;
+            for (const fn of cleanups.splice(0)) fn();
             observer?.disconnect();
-            if (frame) cancelAnimationFrame(frame);
+            observer = null;
+            if (frame) { cancelAnimationFrame(frame); frame = null; }
             clearInterval(clock);
+            clock = null;
             bar?.remove();
+            bar = null;
+            lastOptionSignature = null;
         },
     };
 }

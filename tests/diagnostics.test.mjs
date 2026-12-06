@@ -447,3 +447,32 @@ test('disabling does not overwrite a fetch wrapper installed later by another ex
     await (await host.fetch(requestUrl, init())).text();
     assert.equal(logger.getRecords().length, 1);
 });
+
+test('standard headers and short values are never added to secrets; cookies and x-api-key are redacted', async () => {
+    const body = {
+        ...baseBody,
+        custom_url: 'https://provider.example/v1?v=1&mode=ok',
+        custom_include_headers: 'Content-Type: application/json\nX-Flag: 1\nX-Custom-Auth: REAL_SECRET_TOKEN',
+    };
+    const errorMsg = 'Status 101 failed; Cookie: session=COOKIE_SECRET_VALUE; theme=dark\nSet-Cookie: sid=SET_COOKIE_SECRET; HttpOnly\nx-api-key: XAPI_SECRET_123 REAL_SECRET_TOKEN';
+    const { host, logger } = fixture(
+        async () => json({ error: { message: errorMsg } }, 500),
+    );
+    const reqInit = init(body, {
+        headers: {
+            'Content-Type': 'application/json',
+            Accept: '*/*',
+            Cookie: 'auth=BROWSER_COOKIE_SECRET',
+            'X-CSRF-Token': 'CSRF_TOKEN_9876',
+        },
+    });
+    await (await host.fetch(requestUrl, reqInit)).json();
+    const [record] = logger.getRecords();
+    // Standard Content-Type and short value "1" must NOT corrupt response.contentType or digits.
+    assert.equal(record.response.contentType, 'application/json');
+    assert.match(record.error.message, /Status 101 failed/);
+    const exported = logger.exportJson();
+    for (const secret of ['COOKIE_SECRET_VALUE', 'SET_COOKIE_SECRET', 'XAPI_SECRET_123', 'REAL_SECRET_TOKEN', 'BROWSER_COOKIE_SECRET', 'CSRF_TOKEN_9876']) {
+        assert.ok(!exported.includes(secret), `secret leaked: ${secret}`);
+    }
+});

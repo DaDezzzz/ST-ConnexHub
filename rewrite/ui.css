@@ -13,7 +13,7 @@
 #cxh_rewrite_base { min-height: 12em; resize: vertical; }
 #cxh_rewrite_status { display: block; margin-top: 6px; }
 #cxh_rewrite_model_status:empty { display: none; }
-@media (pointer: coarse), (any-pointer: coarse), (hover: none), (max-width: 600px) {
+@media (pointer: coarse), (hover: none), (max-width: 600px) {
     .cxh-rewrite-bar { justify-content: center; gap: 10px; margin-top: 12px; }
     .cxh-rewrite-bar .menu_button_icon { flex-basis: 40px; width: 40px; min-width: 40px; height: 40px; }
     #cxh_rewrite .cxh-model-row { flex-wrap: nowrap; gap: 6px; }

@@ -7,9 +7,25 @@ import assert from 'node:assert/strict';
 // Resolve imports against a virtual SillyTavern root instead of requiring a local checkout.
 const ROOT = '/st/public';
 const EXT = `${ROOT}/scripts/extensions/third-party/ST-ConnexHub`;
-const files = ['index.js', 'diagnostics.js', 'diagnostics-panel.js', 'rewrite/controller.js',
-    'rewrite/ui.js', 'rewrite/inplace-rewrite.js', 'rewrite/revisions.js',
-    'rewrite/mvu-compat.js', 'rewrite/background-scheduler.js'];
+const files = [
+    'index.js',
+    'utils.js',
+    'yaml.js',
+    'storage.js',
+    'transport.js',
+    'model-dropdown.js',
+    'diagnostics.js',
+    'diagnostics-store.js',
+    'diagnostics-panel.js',
+    'rewrite/routing.js',
+    'rewrite/diagnostics-log.js',
+    'rewrite/controller.js',
+    'rewrite/ui.js',
+    'rewrite/inplace-rewrite.js',
+    'rewrite/revisions.js',
+    'rewrite/mvu-compat.js',
+    'rewrite/background-scheduler.js',
+];
 
 test('relative imports resolve inside the SillyTavern public tree', () => {
     const problems = [];

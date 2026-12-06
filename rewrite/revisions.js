@@ -1,24 +1,24 @@
 import * as core from '../../../../../script.js';
 import { getContext } from '../../../../extensions.js';
 import { SWIPE_DIRECTION, SWIPE_SOURCE } from '../../../../constants.js';
+import { clonePlain, fingerprint, keyOf, messageInfo } from '../utils.js';
 import { restoreMvu, commitMvu, mergeSwipeVariables, syncMvuChat, mvuTransaction, finishMvu } from './mvu-compat.js';
 
+export { keyOf };
 export const REVISION = 'auto_rewrite_revision';
 export const TEMP = 'auto_rewrite_temporary';
 const RECEIPT = 'st.auto-rewrite.pending:';
-export const keyOf = ctx => `${ctx.groupId ?? ''}|${ctx.characterId ?? ''}|${ctx.getCurrentChatId() ?? ''}`;
-
-function fingerprint(text) {
-    // Native swipe generation can temporarily expose an unfilled array slot.
-    if (typeof text !== 'string') return null;
-    let value = 2166136261;
-    for (let i = 0; i < text.length; i++) value = Math.imul(value ^ text.charCodeAt(i), 16777619);
-    return `${text.length}:${value >>> 0}`;
-}
+const info = messageInfo;
 
 export function remember(job) {
-    try { sessionStorage.setItem(RECEIPT + job.key, JSON.stringify({ id: job.id, index: job.index,
-        sourceSwipe: job.attempt.swipeId, sourceHash: fingerprint(job.attempt.text) })); } catch { /* Storage is optional. */ }
+    try {
+        sessionStorage.setItem(RECEIPT + job.key, JSON.stringify({
+            id: job.id,
+            index: job.index,
+            sourceSwipe: job.attempt.swipeId,
+            sourceHash: fingerprint(job.attempt.text),
+        }));
+    } catch { /* Storage is optional. */ }
 }
 
 export function forget(job) {
@@ -28,24 +28,46 @@ export function forget(job) {
     } catch { /* Storage is optional. */ }
 }
 
+/**
+ * Locate `job.feedback` at or after `job.index + 1`, allowing non-user character-card
+ * `tail` entries to sit between `job.index` and `job.feedback`.
+ */
+export function feedbackIndexOf(job, ctx = getContext()) {
+    if (!job?.feedback || job.feedback.extra?.[TEMP]?.id !== job.id) return -1;
+    const fbIndex = ctx.chat.indexOf(job.feedback, job.index + 1);
+    if (fbIndex <= job.index) return -1;
+    for (let i = job.index + 1; i < fbIndex; i++) {
+        const message = ctx.chat[i];
+        if (!message || message.is_user || message.extra?.[TEMP] != null) return -1;
+    }
+    for (let i = fbIndex + 1; i < ctx.chat.length; i++) {
+        if (ctx.chat[i]?.is_user) return -1;
+    }
+    return fbIndex;
+}
+
 export function ownsTail(job, ctx = getContext()) {
     return keyOf(ctx) === job.key && ctx.chat[job.index] === job.source
         && job.source.mes === job.attempt.text && (job.source.swipe_id ?? 0) === job.attempt.swipeId
         && job.prefix.every((message, i) => ctx.chat[i] === message)
-        && ctx.chat[job.index + 1] === job.feedback && job.feedback?.extra?.[TEMP]?.id === job.id
-        && ctx.chat.slice(job.index + 2).every(message => !message.is_user);
+        && feedbackIndexOf(job, ctx) > job.index;
 }
 
 export function rememberStoppedFallback(job) {
     if (!ownsTail(job) || !job.stoppedDraft?.mes?.trim()) return;
-    job.feedback.extra[TEMP].stopped = { draft: structuredClone(job.stoppedDraft),
-        timing: structuredClone(job.timing), automatic: job.automatic };
+    job.feedback.extra[TEMP].stopped = {
+        draft: clonePlain(job.stoppedDraft),
+        timing: clonePlain(job.timing),
+        automatic: job.automatic,
+        userStopRequested: Boolean(job.userStopRequested),
+    };
 }
 
 export function liveReply(job) {
     if (!job || job.cancelled || !ownsTail(job)) return null;
     const ctx = getContext();
-    for (let index = ctx.chat.length - 1; index > job.index + 1; index--) {
+    const fbIndex = feedbackIndexOf(job, ctx);
+    for (let index = ctx.chat.length - 1; index > fbIndex; index--) {
         const message = ctx.chat[index];
         if (!message.is_user && !message.is_system && document.querySelector(`#chat > .mes[mesid="${index}"]`)) {
             return { key: job.key, index, message, text: message.mes, swipeId: message.swipe_id ?? 0, preview: true };
@@ -64,9 +86,10 @@ export function markStaging(job) {
     if (!job || !ownsTail(job)) return;
     const source = document.querySelector(`#chat > .mes[mesid="${job.index}"]`);
     const preview = liveReply(job);
+    const fbIndex = feedbackIndexOf(job);
     document.querySelectorAll('#chat > .mes').forEach(node => {
         const index = Number(node.getAttribute('mesid'));
-        if (index > job.index) node.classList.toggle('auto-rewrite-staging', index !== preview?.index);
+        if (index >= fbIndex) node.classList.toggle('auto-rewrite-staging', index !== preview?.index);
     });
     if (job.cancelled) { revealOriginal(source); return; }
     if (preview) {
@@ -137,43 +160,49 @@ async function redraw(index, key, { preserve = false } = {}) {
     return pin;
 }
 
-function info(message) {
-    return { send_date: message.send_date, gen_started: message.gen_started, gen_finished: message.gen_finished,
-        extra: structuredClone(message.extra ?? {}) };
+function renderMissingTail(ctx, job, tail) {
+    for (const message of tail) {
+        const index = ctx.chat.indexOf(message);
+        if (index > job.index && !globalThis.document?.querySelector?.(`#chat > .mes[mesid="${index}"]`)) {
+            ctx.addOneMessage(message, { type: 'swipe', forceId: index, scroll: false });
+        }
+    }
 }
 
 export async function collapse(job, result) {
     const ctx = getContext();
     if (!ownsTail(job, ctx)) throw new Error('聊天或原稿已变化，未覆盖新的聊天内容');
-    const original = structuredClone(job.original);
+    const original = clonePlain(job.original);
     const sourceSwipe = job.attempt.swipeId;
     if (!Array.isArray(original.swipes) || !original.swipes.length) original.swipes = [original.mes];
     original.swipes[sourceSwipe] = job.attempt.text;
-    original.swipe_info = original.swipes.map((_, i) => structuredClone(original.swipe_info?.[i] ?? {}));
+    original.swipe_info = original.swipes.map((_, i) => clonePlain(original.swipe_info?.[i] ?? {}));
     original.swipe_info[sourceSwipe] = info(original);
-    const final = { ...original, ...structuredClone(result), name: original.name, is_user: false, is_system: false };
-    final.extra = structuredClone(result.extra ?? {});
+    const final = { ...original, ...clonePlain(result), name: original.name, is_user: false, is_system: false };
+    final.extra = clonePlain(result.extra ?? {});
     delete final.extra[TEMP];
     const parent = original.extra?.[REVISION];
     const inherited = parent?.originalHash ? original.swipes.findIndex(text => fingerprint(text) === parent.originalHash) : parent?.originalSwipe;
     const originalSwipe = Number.isInteger(inherited) && inherited >= 0 && inherited < original.swipes.length ? inherited : sourceSwipe;
     const rewrittenSwipe = original.swipes.length;
-    final.extra[REVISION] = { id: job.id, originalSwipe, originalHash: fingerprint(original.swipes[originalSwipe]), sourceSwipe, rewrittenSwipe,
-        automatic: job.automatic, timing: { ...job.timing },
-        stopped: Boolean(job.stopRequested), mvuPending: Boolean(job.mvuPending) };
+    final.extra[REVISION] = {
+        id: job.id,
+        originalSwipe,
+        originalHash: fingerprint(original.swipes[originalSwipe]),
+        sourceSwipe,
+        rewrittenSwipe,
+        automatic: job.automatic,
+        timing: { ...job.timing },
+        stopped: Boolean(job.userStopRequested ?? job.stopRequested),
+        mvuPending: Boolean(job.mvuPending),
+    };
     final.swipes = [...original.swipes, final.mes];
     final.swipe_id = rewrittenSwipe;
     final.swipe_info = [...original.swipe_info, info(final)];
     mergeSwipeVariables(original, result, final);
     // Keep the card's own entries that sat after the reply (rendered panels,
-    // tool results, inserted notices). They were snapshotted when the job started
-    // and are restored unchanged, so a card that renders its state in a follow-up
-    // message does not lose it when the newer version replaces the turn.
-    // Every non-user entry the card left after the reply is restored verbatim.
-    // Inserted system notices are part of the card's presentation and were the
-    // reason the previous version deleted them.
-    const tail = (job.tail ?? []).filter(message => !message.is_user
-        && message.extra?.[TEMP]?.id !== job.id);
+    // tool results, inserted notices).
+    const tail = (job.tail ?? []).filter(message => !message.is_user && message.extra?.[TEMP]?.id !== job.id);
     ctx.chat.splice(job.index, ctx.chat.length - job.index, final, ...tail);
     commitMvu(job, final);
     job.settled = true;
@@ -186,19 +215,10 @@ export async function collapse(job, result) {
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_UPDATED, job.index);
     if (keyOf(getContext()) !== job.key) return;
     await ctx.eventSource.emit(ctx.eventTypes.CHARACTER_MESSAGE_RENDERED, job.index, 'swipe');
-    requestAnimationFrame(() => { if (keyOf(getContext()) === job.key) applyAnchor(pin); });
-    // Re-insert the card's own trailing entries into the DOM. They were kept in
-    // the chat array above; without a render the panels after the reply disappear
-    // until the next reload even though their data survived.
-    for (const message of tail) {
-        const index = ctx.chat.indexOf(message);
-        if (index > job.index && !document.querySelector(`#chat > .mes[mesid="${index}"]`)) {
-            ctx.addOneMessage(message, { type: 'swipe', forceId: index, scroll: false });
-        }
-    }
+    globalThis.requestAnimationFrame?.(() => { if (keyOf(getContext()) === job.key) applyAnchor(pin); });
+    renderMissingTail(ctx, job, tail);
     if (tail.length) await ctx.eventSource.emit(ctx.eventTypes.MORE_MESSAGES_LOADED);
-    if (keyOf(getContext()) !== job.key) return;
-    if (keyOf(getContext()) !== job.key || ctx.chat[job.index] !== final) return;
+    if (keyOf(getContext()) !== job.key || getContext().chat[job.index] !== final) return;
     final.swipes[final.swipe_id] = final.mes;
     final.swipe_info[final.swipe_id] = info(final);
     await ctx.saveChat();
@@ -211,7 +231,8 @@ export async function restore(job) {
             restoreMvu(job);
             await ctx.saveChat();
         }
-        forget(job); return true;
+        forget(job);
+        return true;
     }
     if (!ownsTail(job, ctx)) {
         // Another turn may have taken over. Undo our source snapshot without
@@ -223,16 +244,30 @@ export async function restore(job) {
         return false;
     }
     restoreMvu(job);
-    ctx.chat.splice(job.index + 1);
+    const tail = (job.tail ?? []).filter(message => !message.is_user && message.extra?.[TEMP]?.id !== job.id);
+    ctx.chat.splice(job.index + 1, ctx.chat.length - job.index - 1, ...tail);
     job.settled = true;
     await ctx.saveChat();
     forget(job);
     const pin = await redraw(job.index, job.key, { preserve: true });
     if (keyOf(getContext()) !== job.key) return true;
     await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_DELETED, ctx.chat.length);
-    requestAnimationFrame(() => { if (keyOf(getContext()) === job.key) applyAnchor(pin); });
+    globalThis.requestAnimationFrame?.(() => { if (keyOf(getContext()) === job.key) applyAnchor(pin); });
+    if (keyOf(getContext()) !== job.key) return true;
+    renderMissingTail(ctx, job, tail);
+    if (tail.length) await ctx.eventSource.emit(ctx.eventTypes.MORE_MESSAGES_LOADED);
     if (keyOf(getContext()) === job.key) await ctx.saveChat();
     return true;
+}
+
+function findFeedbackAfter(chat, sourceIndex, id) {
+    for (let i = sourceIndex + 1; i < chat.length; i++) {
+        const message = chat[i];
+        if (!message) break;
+        if (message.extra?.[TEMP]?.id === id) return i;
+        if (message.is_user) break;
+    }
+    return -1;
 }
 
 export async function recover() {
@@ -242,7 +277,7 @@ export async function recover() {
     if (!saved) {
         const index = ctx.chat.findIndex((message, i) => {
             const transaction = mvuTransaction(message);
-            return transaction && ctx.chat[i + 1]?.extra?.[TEMP]?.id === transaction.id;
+            return transaction && findFeedbackAfter(ctx.chat, i, transaction.id) > i;
         });
         if (index >= 0) {
             const transaction = mvuTransaction(ctx.chat[index]);
@@ -251,23 +286,43 @@ export async function recover() {
     }
     if (!saved || !Number.isInteger(saved.index)) return false;
     const source = ctx.chat[saved.index];
-    const feedback = ctx.chat[saved.index + 1];
+    const feedbackIndex = findFeedbackAfter(ctx.chat, saved.index, saved.id);
+    const feedback = feedbackIndex > saved.index ? ctx.chat[feedbackIndex] : null;
     if (!source || source.is_user || source.is_system || fingerprint(source.mes ?? '') !== saved.sourceHash || feedback?.extra?.[TEMP]?.id !== saved.id) return false;
+    const tail = ctx.chat.slice(saved.index + 1, feedbackIndex)
+        .filter(message => Boolean(message) && !message.is_user && message.extra?.[TEMP] == null);
     const stopped = feedback.extra[TEMP].stopped;
     if (stopped?.draft?.mes?.trim() && stopped.draft.mes.trim() !== '...') {
-        const job = { ...saved, key: keyOf(ctx), source, feedback,
-            prefix: ctx.chat.slice(0, saved.index), mvu: mvuTransaction(source),
+        const job = {
+            ...saved,
+            key: keyOf(ctx),
+            source,
+            feedback,
+            prefix: ctx.chat.slice(0, saved.index),
+            tail,
+            mvu: mvuTransaction(source),
             attempt: { text: source.mes, swipeId: saved.sourceSwipe },
-            stopRequested: true, timing: stopped.timing, automatic: stopped.automatic };
+            stopRequested: true,
+            userStopRequested: stopped.userStopRequested ?? true,
+            timing: stopped.timing,
+            automatic: stopped.automatic,
+        };
         restoreMvu(job);
-        job.original = structuredClone(source);
-        const result = structuredClone(stopped.draft);
+        job.original = clonePlain(source);
+        const result = clonePlain(stopped.draft);
         await finishMvu(job, result, () => ownsTail(job));
         await collapse(job, result);
         return 'stopped';
     }
-    return restore({ ...saved, key: keyOf(ctx), source, feedback, prefix: ctx.chat.slice(0, saved.index),
-        attempt: { text: source.mes, swipeId: saved.sourceSwipe } });
+    return restore({
+        ...saved,
+        key: keyOf(ctx),
+        source,
+        feedback,
+        prefix: ctx.chat.slice(0, saved.index),
+        tail,
+        attempt: { text: source.mes, swipeId: saved.sourceSwipe },
+    });
 }
 
 export function versionLink(reply) {

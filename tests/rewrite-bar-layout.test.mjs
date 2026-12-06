@@ -26,9 +26,19 @@ test('rewrite bar keeps a low-specificity base rule for flex parents', () => {
     assert.match(rule, /justify-content:\s*flex-end/, '桌面端按钮应右对齐');
 });
 
-test('touch media query centers the bar without overriding stretch', () => {
+test('touch media query centers the bar without overriding stretch and avoids any-pointer: coarse', () => {
     const mobile = css.slice(css.indexOf('@media (pointer: coarse)'));
     const body = mobile.slice(mobile.indexOf('.cxh-rewrite-bar'), mobile.indexOf('}', mobile.indexOf('.cxh-rewrite-bar')));
     assert.match(body, /justify-content:\s*center/);
     assert.doesNotMatch(body, /width:\s*100%/, '避免再次引入在 flex/grid item 上不可靠的百分比宽度');
+    assert.doesNotMatch(css, /any-pointer:\s*coarse/, '避免误伤带触摸屏的桌面设备');
 });
+
+test('model dropdown span isolates BiDi direction for Safari punctuation safety', () => {
+    const mainCss = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
+    const idx = mainCss.indexOf('.cxh-dd-item > span');
+    assert.notEqual(idx, -1);
+    const block = mainCss.slice(idx, mainCss.indexOf('}', idx));
+    assert.match(block, /unicode-bidi:\s*isolate/);
+});
+

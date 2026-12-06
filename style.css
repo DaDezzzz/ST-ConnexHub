@@ -113,24 +113,18 @@
     opacity: 0.75;
 }
 
-.cxh-active-hint {
-    padding: 4px 8px;
-    border-radius: 4px;
-    background: rgba(255, 193, 7, 0.12);
-    border-left: 3px solid rgba(255, 193, 7, 0.7);
-    opacity: 1;
+.cxh-hint:empty {
+    display: none;
 }
 
-/* ── 模型行：选择框 60% + 获取按钮固定 ─────────── */
+.cxh-field-unsupported {
+    opacity: 0.55;
+}
+
+/* ── 模型行 ─────────── */
 
 .cxh-model-row {
     flex-wrap: nowrap;
-}
-
-.cxh-model-select {
-    flex: 1 1 60%;
-    min-width: 0;
-    max-width: 60%;
 }
 
 /* ── 模型自绘下拉（input + 箭头 + 弹出列表） ─────────── */
@@ -189,6 +183,7 @@
 
 .cxh-dd-item > span {
     direction: ltr;
+    unicode-bidi: isolate;
 }
 .cxh-dd-item:hover,
 .cxh-dd-item-active {
@@ -278,10 +273,6 @@
 .cxh-collapse-nested > .cxh-collapse-header {
     font-size: 0.88em;
     padding: 6px 10px;
-}
-
-.cxh-actions {
-    margin-top: 10px;
 }
 
 .cxh-status {
@@ -383,13 +374,6 @@
 .cxh-status[data-kind="err"] { background: rgba(248, 113, 113, 0.12); border-left-color: #f87171; color: #f87171; }
 .cxh-status[data-kind="info"] { background: rgba(148, 163, 184, 0.12); border-left-color: #94a3b8; color: var(--SmartThemeBodyColor, #94a3b8); }
 
-.cxh-sub-drawer {
-    margin: 8px 0;
-    border: 1px solid rgba(128, 128, 128, 0.2);
-    border-radius: 4px;
-    padding: 4px 8px;
-}
-
 .cxh-check-grid {
     display: grid;
     /* 给长参数名预留复选框和间距，避免 presence/frequency_penalty 被挤压。 */
@@ -484,14 +468,9 @@
         min-height: 38px;
     }
 
-    /* 模型行保持一行但比例放宽 */
+    /* 模型行保持一行 */
     .cxh-model-row {
         flex-wrap: nowrap;
-    }
-
-    .cxh-model-select {
-        flex: 1 1 auto;
-        max-width: none;
     }
 
     .cxh-btn-fetch {

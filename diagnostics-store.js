@@ -22,12 +22,18 @@ export function millisecondsUntilNextReset(value = new Date()) {
 }
 
 function validRecord(record) {
-    return record && typeof record.id === 'string' && typeof record.outcome === 'string'
-        && Number.isFinite(Date.parse(record.startedAt));
+    return Boolean(record && typeof record.id === 'string' && typeof record.outcome === 'string'
+        && Number.isFinite(Date.parse(record.startedAt)));
 }
 
+/**
+ * Pick the newest request primarily by `startedAt` so a slower earlier request finishing
+ * later cannot overwrite a newer request. Use `updatedAt` only as a tie-breaker.
+ */
 function latestRecord(records) {
     return records.filter(validRecord).sort((a, b) => {
+        const startDiff = Date.parse(a.startedAt) - Date.parse(b.startedAt);
+        if (startDiff !== 0) return startDiff;
         const aTime = Date.parse(a.updatedAt || a.startedAt);
         const bTime = Date.parse(b.updatedAt || b.startedAt);
         return aTime - bTime;
@@ -40,30 +46,51 @@ export function createDiagnosticsStore({ getStorage = () => globalThis.localStor
     let lastPruned = false;
     const currentPeriod = () => diagnosticsPeriod(new Date(now()));
 
-    function readArchive() {
-        const raw = getStorage().getItem(LOGS_KEY);
-        if (!raw) return { record: null, period: currentPeriod(), migrated: false };
-        if (raw.length > MAX_CHARS) throw new Error('Oversized diagnostic archive');
-        const data = JSON.parse(raw);
+    function parseArchivePayload(raw) {
+        if (raw.length > MAX_CHARS) return null;
+        let data;
+        try {
+            data = JSON.parse(raw);
+        } catch {
+            return null;
+        }
         if (data?.schemaVersion === SCHEMA_VERSION) {
-            const record = data.record ?? latestRecord(Array.isArray(data.records) ? data.records : []);
+            const record = data.record !== undefined
+                ? data.record
+                : latestRecord(Array.isArray(data.records) ? data.records : []);
             if (typeof data.period !== 'string' || (record !== null && !validRecord(record))) {
-                throw new Error('Invalid diagnostic archive');
+                return null;
             }
-            return { record, period: data.period, migrated: false };
+            return { record, period: data.period, migrated: false, hadLegacyRecords: Array.isArray(data.records) };
         }
         // v1 migration: retain only its latest valid record when it belongs to the current 06:00 period.
         if (data?.schemaVersion === 1 && Array.isArray(data.records)) {
-            return { record: latestRecord(data.records), period: null, migrated: true };
+            return { record: latestRecord(data.records), period: null, migrated: true, hadLegacyRecords: true };
         }
-        throw new Error('Invalid diagnostic archive');
+        return null;
+    }
+
+    function readArchive() {
+        const storage = getStorage();
+        const raw = storage.getItem(LOGS_KEY);
+        if (!raw) return { record: null, period: currentPeriod(), migrated: false, recovered: false };
+        const parsed = parseArchivePayload(raw);
+        if (!parsed) {
+            // Self-heal corrupted or oversized archives instead of staying permanently unavailable.
+            storage.removeItem(LOGS_KEY);
+            return { record: null, period: currentPeriod(), migrated: false, recovered: true };
+        }
+        return { ...parsed, recovered: false };
     }
 
     function writeRecord(record) {
         const kept = record || null;
-        // Keep records[0] as a compatibility view for existing local inspection tools.
-        const text = JSON.stringify({ schemaVersion: SCHEMA_VERSION, period: currentPeriod(),
-            record: kept, records: kept ? [kept] : [] });
+        // Single copy of the latest record (no duplicate `records` array serialization).
+        const text = JSON.stringify({
+            schemaVersion: SCHEMA_VERSION,
+            period: currentPeriod(),
+            record: kept,
+        });
         if (text.length > MAX_CHARS) throw new Error('Oversized diagnostic record');
         getStorage().setItem(LOGS_KEY, text);
         state = 'saved';
@@ -81,14 +108,17 @@ export function createDiagnosticsStore({ getStorage = () => globalThis.localStor
             let records = [];
             lastPruned = false;
             try {
-                enabled = getStorage().getItem(ENABLED_KEY) === 'true';
+                const storage = getStorage();
+                enabled = storage.getItem(ENABLED_KEY) === 'true';
+                const hadRaw = Boolean(storage.getItem(LOGS_KEY));
                 const archive = readArchive();
                 const periodMatches = archive.migrated
                     ? diagnosticsPeriod(new Date(archive.record?.startedAt || now())) === currentPeriod()
                     : archive.period === currentPeriod();
                 if (periodMatches && archive.record) records = [normalizeRecord(archive.record)];
                 else if (archive.record) lastPruned = true;
-                if (getStorage().getItem(LOGS_KEY)) writeRecord(records[0] || null);
+                if (hadRaw && !archive.recovered) writeRecord(records[0] || null);
+                else if (state === 'unavailable') state = 'available';
             } catch {
                 state = 'unavailable';
             }

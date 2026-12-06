@@ -23,24 +23,46 @@ test('06:00 local boundary assigns the expected period', () => {
     assert.equal(millisecondsUntilNextReset(new Date(2026, 8, 18, 6, 0, 0)), 24 * 60 * 60 * 1000);
 });
 
-test('store persists only the latest request and protects it from a late older tab write', () => {
+test('store persists only one copy of the latest request sorted by startedAt', () => {
     const storage = memoryStorage();
     const now = () => new Date(2026, 8, 18, 12).getTime();
     const store = createDiagnosticsStore({ getStorage: () => storage, now });
-    const older = record('old', '2026-09-18T02:00:00.000Z');
-    const newer = record('new', '2026-09-18T03:00:00.000Z');
-    assert.equal(store.save([older, newer]), true);
-    assert.equal(JSON.parse(storage.value(LOGS_KEY)).record.id, 'new');
-    assert.equal(store.save([older]), true);
-    assert.equal(JSON.parse(storage.value(LOGS_KEY)).record.id, 'new');
+    // Older request started first (02:00) but finished much later (04:00) than newer request (03:00 -> 03:01).
+    const olderSlow = record('old-slow', '2026-09-18T02:00:00.000Z', '2026-09-18T04:00:00.000Z');
+    const newerFast = record('new-fast', '2026-09-18T03:00:00.000Z', '2026-09-18T03:01:00.000Z');
+    assert.equal(store.save([olderSlow, newerFast]), true);
+    const saved = JSON.parse(storage.value(LOGS_KEY));
+    assert.equal(saved.record.id, 'new-fast');
+    assert.equal(Object.hasOwn(saved, 'records'), false, 'must not double-serialize record and records');
+    // Late snapshot from olderSlow arriving afterwards must NOT overwrite newerFast.
+    assert.equal(store.save([olderSlow]), true);
+    assert.equal(JSON.parse(storage.value(LOGS_KEY)).record.id, 'new-fast');
+});
+
+test('corrupted or oversized archives self-heal automatically instead of locking store unavailable', () => {
+    const now = () => new Date(2026, 8, 18, 12).getTime();
+    for (const badPayload of ['{corrupt json', JSON.stringify({ schemaVersion: 99 }), 'x'.repeat(300 * 1024)]) {
+        const storage = memoryStorage({ [LOGS_KEY]: badPayload });
+        const store = createDiagnosticsStore({ getStorage: () => storage, now });
+        const loaded = store.load();
+        assert.deepEqual(loaded.records, []);
+        assert.equal(store.state, 'available');
+        assert.equal(storage.value(LOGS_KEY), undefined);
+        // Subsequent save succeeds cleanly after self-heal.
+        assert.equal(store.save([record('fresh', '2026-09-18T03:00:00.000Z')]), true);
+        assert.equal(store.state, 'saved');
+        assert.equal(JSON.parse(storage.value(LOGS_KEY)).record.id, 'fresh');
+    }
 });
 
 test('load migrates v1 to its latest valid record', () => {
     const first = record('first', '2026-09-18T02:00:00.000Z');
     const latest = record('latest', '2026-09-18T03:00:00.000Z', '2026-09-18T03:01:00.000Z');
     const storage = memoryStorage({ [LOGS_KEY]: JSON.stringify({ schemaVersion: 1, records: [first, latest] }) });
-    const store = createDiagnosticsStore({ getStorage: () => storage,
-        now: () => new Date(2026, 8, 18, 12).getTime() });
+    const store = createDiagnosticsStore({
+        getStorage: () => storage,
+        now: () => new Date(2026, 8, 18, 12).getTime(),
+    });
     const loaded = store.load();
     assert.deepEqual(loaded.records.map(item => item.id), ['latest']);
     assert.equal(JSON.parse(storage.value(LOGS_KEY)).schemaVersion, 2);

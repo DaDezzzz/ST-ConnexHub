@@ -1,5 +1,5 @@
 import { createDiagnostics } from './diagnostics.js';
-import { createDiagnosticsStore, millisecondsUntilNextReset } from './diagnostics-store.js';
+import { createDiagnosticsStore, diagnosticsPeriod, millisecondsUntilNextReset } from './diagnostics-store.js';
 import { createRewriteDiagnostics } from './rewrite/diagnostics-log.js';
 
 const OUTCOMES = {
@@ -56,9 +56,25 @@ function detailRequest(record) {
     return details.join('\n').slice(0, 3000);
 }
 
-/** 默认关闭；只在当前浏览器、当前站点保存有界诊断摘要，不同步酒馆账户配置。 */
+function summarizeBriefRequest(record) {
+    return {
+        id: record.id,
+        startedAt: record.startedAt,
+        phase: record.phase || 'initial',
+        automatic: record.automatic,
+        connectionName: record.connectionName || '(未命名)',
+        model: record.request?.model || '',
+        status: record.response?.status ?? null,
+        outcome: record.outcome,
+    };
+}
+
+/**
+ * 默认关闭且不包装 `fetch`（走原生链路）；开启后才观测请求并在当前浏览器保存有界诊断摘要。
+ * 重写生命周期日志始终在内存中展示最近 10 条，不包装 `fetch`、不写入本机。
+ */
 export function mountDiagnosticsPanel(root, { shouldRecord, getSecrets, getRequestMetadata, host = globalThis,
-    baseUrl = globalThis.location?.href, getStorage = () => host.localStorage } = {}) {
+    baseUrl = globalThis.location?.href, getStorage = () => host.localStorage, now = () => Date.now() } = {}) {
     if (!root) return null;
     const checkbox = root.querySelector('#cxh_diagnostics_enabled');
     const exportButton = root.querySelector('#cxh_diagnostics_export');
@@ -68,42 +84,62 @@ export function mountDiagnosticsPanel(root, { shouldRecord, getSecrets, getReque
     if (!checkbox || !exportButton || !clearButton || !status || !output) return null;
     const downloads = new Map();
     let resetTimer = null;
-    const store = createDiagnosticsStore({ getStorage });
-    const rewriteLog = createRewriteDiagnostics();
+    const store = createDiagnosticsStore({ getStorage, now });
+    const rewriteLog = createRewriteDiagnostics({ getSecrets });
+    let activePeriod = diagnosticsPeriod(new Date(now()));
     const restored = store.load();
     let detailed = restored.enabled;
-    const logger = createDiagnostics({ host, baseUrl, shouldRecord, getSecrets, getRequestMetadata,
-        initialRecords: restored.records, onChange: persistAndRender,
-        shouldPersist: () => detailed });
+    const logger = createDiagnostics({
+        host,
+        baseUrl,
+        shouldRecord,
+        getSecrets,
+        getRequestMetadata,
+        initialRecords: restored.enabled ? restored.records : [],
+        onChange: persistAndRender,
+        shouldPersist: () => detailed,
+    });
 
     function persistAndRender() {
-        if (logger.persistentCount) store.save(logger.getPersistentRecords().slice(-1));
+        if (detailed && logger.persistentCount) store.save(logger.getPersistentRecords().slice(-1));
         render();
     }
 
     function render() {
         checkbox.checked = detailed;
-        exportButton.disabled = clearButton.disabled = logger.count === 0 && !rewriteLog.latest();
+        const hasDetailedExport = detailed && logger.persistentCount > 0;
+        const hasRewrite = Boolean(rewriteLog.latest());
+        exportButton.disabled = !hasDetailedExport && !hasRewrite;
+        clearButton.disabled = logger.count === 0 && !hasRewrite;
         const records = logger.getRecords();
         const latest = records[records.length - 1];
         const lifecycle = rewriteLog.latest();
-        const result = latest ? ` · 最近：${OUTCOMES[latest.outcome] || latest.outcome}${latest.phase === 'rewrite' ? '（重写）' : ''}` : '';
+        const result = detailed && latest
+            ? ` · 最近：${OUTCOMES[latest.outcome] || latest.outcome}${latest.phase === 'rewrite' ? '（重写）' : ''}`
+            : '';
         const rewriteResult = lifecycle ? ` · 重写：${lifecycle.outcome}${lifecycle.error ? `（${lifecycle.error}）` : ''}` : '';
-        const storage = !detailed ? '简要日志仅在本页展示'
+        const storage = !detailed ? '已关闭（原生请求链路未拦截）'
             : store.state === 'unavailable' ? '详细日志保存不可用，请关闭页面前导出'
                 : '详细日志仅保存最近一次 · 每日 06:00 清理';
-        status.textContent = `${detailed ? '详细记录中' : '仅简要展示'} · ${storage}${result}${rewriteResult}`;
+        status.textContent = `${detailed ? '详细记录中' : '已关闭'} · ${storage}${result}${rewriteResult}`;
         const lines = [
-            ...records.map(record => ({ at: record.startedAt, text: briefRequest(record), detail: detailRequest(record) })),
+            ...(detailed ? records.map(record => ({ at: record.startedAt, text: briefRequest(record), detail: detailRequest(record) })) : []),
             ...rewriteLog.getRecords().map(record => ({ at: record.updatedAt, text: briefRewrite(record), detail: record.stack || record.error })),
         ].sort((a, b) => String(a.at).localeCompare(String(b.at))).slice(-10);
-        output.value = lines.length ? lines.map(line => `${line.text}${line.detail ? `\n${line.detail}` : ''}`).join('\n\n') : '暂无日志。发送请求或执行重写后，这里会显示简要信息。';
+        output.value = lines.length
+            ? lines.map(line => `${line.text}${line.detail ? `\n${line.detail}` : ''}`).join('\n\n')
+            : (detailed ? '暂无日志。发送请求或执行重写后，这里会显示诊断摘要。' : '暂无日志。详细排查已关闭（未包装 fetch），执行重写后将在此显示最近 10 条重写日志。');
         output.scrollTop = output.scrollHeight;
     }
 
     function clearExpired() {
-        if (!store.clearIfPeriodChanged()) return false;
+        const period = diagnosticsPeriod(new Date(now()));
+        const storeChanged = store.clearIfPeriodChanged();
+        const periodChanged = period !== activePeriod;
+        activePeriod = period;
+        if (!storeChanged && !periodChanged) return false;
         logger.clear();
+        rewriteLog.clear();
         render();
         return true;
     }
@@ -114,43 +150,58 @@ export function mountDiagnosticsPanel(root, { shouldRecord, getSecrets, getReque
         resetTimer = host.setTimeout?.(() => {
             clearExpired();
             scheduleReset();
-        }, millisecondsUntilNextReset(new Date())) ?? null;
+        }, millisecondsUntilNextReset(new Date(now()))) ?? null;
     }
 
     function resume() {
         clearExpired();
         scheduleReset();
     }
+
     function change(event) {
         if (event.target !== checkbox) return;
+        const next = Boolean(checkbox.checked);
         try {
-            detailed = checkbox.checked;
-            store.setEnabled(detailed);
-            if (detailed && logger.persistentCount) store.save(logger.getPersistentRecords().slice(-1));
-            else if (!detailed) store.clear();
+            if (next) {
+                logger.enable();
+                detailed = true;
+                store.setEnabled(true);
+                if (logger.persistentCount) store.save(logger.getPersistentRecords().slice(-1));
+            } else {
+                detailed = false;
+                logger.disable();
+                store.setEnabled(false);
+                store.clear();
+            }
             render();
         } catch {
             checkbox.checked = detailed;
             status.textContent = '无法切换诊断状态；聊天请求未被主动取消。';
         }
     }
+
     function releaseDownload(url) {
         clearTimeout(downloads.get(url));
         downloads.delete(url);
         URL.revokeObjectURL(url);
     }
+
     function click(event) {
         if (event.target.closest('#cxh_diagnostics_clear')) {
             store.clear();
             logger.clear();
             rewriteLog.clear();
             render();
-        } else if (event.target.closest('#cxh_diagnostics_export') && (logger.count || rewriteLog.latest())) {
+        } else if (event.target.closest('#cxh_diagnostics_export') && ((detailed && logger.persistentCount) || rewriteLog.latest())) {
             let url;
             const link = root.ownerDocument.createElement('a');
             try {
                 const exported = JSON.parse(logger.exportJson());
-                exported.briefRequests = logger.getRecords();
+                if (detailed) {
+                    exported.briefRequests = logger.getRecords().map(summarizeBriefRequest);
+                } else {
+                    exported.records = [];
+                }
                 exported.rewriteLifecycle = rewriteLog.getRecords();
                 url = URL.createObjectURL(new Blob([JSON.stringify(exported, null, 2)], { type: 'application/json;charset=utf-8' }));
                 link.href = url;
@@ -167,23 +218,28 @@ export function mountDiagnosticsPanel(root, { shouldRecord, getSecrets, getReque
             }
         }
     }
+
     root.addEventListener('change', change);
     root.addEventListener('click', click);
     // Flush only safe metadata on page exit; do not stop or cancel the underlying stream.
-    const flush = () => { if (logger.persistentCount) store.save(logger.getPersistentRecords().slice(-1)); };
+    const flush = () => { if (detailed && logger.persistentCount) store.save(logger.getPersistentRecords().slice(-1)); };
     host.addEventListener?.('pagehide', flush);
     host.addEventListener?.('pageshow', resume);
     root.ownerDocument.addEventListener?.('visibilitychange', resume);
-    if (restored.enabled) {
-        try { logger.enable(); }
-        catch { store.setEnabled(false); }
+    if (detailed) {
+        try {
+            logger.enable();
+        } catch {
+            detailed = false;
+            store.setEnabled(false);
+        }
     }
-    logger.enable();
     scheduleReset();
     render();
     return {
         clear() { store.clear(); logger.clear(); rewriteLog.clear(); },
         recordRewrite(event) { rewriteLog.record(event); render(); },
+        clearExpired,
         dispose() {
             root.removeEventListener('change', change);
             root.removeEventListener('click', click);
@@ -192,6 +248,7 @@ export function mountDiagnosticsPanel(root, { shouldRecord, getSecrets, getReque
             root.ownerDocument.removeEventListener?.('visibilitychange', resume);
             if (resetTimer !== null) host.clearTimeout?.(resetTimer);
             logger.disable();
+            detailed = false;
             store.setEnabled(false);
             store.clear();
             logger.clear();

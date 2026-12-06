@@ -7,7 +7,7 @@
     "css": "style.css",
     "author": "waylon256yhw",
     "version": "1.2.2",
-    "homePage": "",
+    "homePage": "https://github.com/DaDezzzz/ST-ConnexHub",
     "auto_update": false,
     "hooks": {
         "clean": "cleanupPluginData",

@@ -103,6 +103,8 @@
                             <i class="fa-solid fa-chevron-down cxh-collapse-arrow"></i>
                         </div>
                         <div class="cxh-collapse-body" style="display:none;">
+                            <small id="cxh_claude_params_hint" class="cxh-hint"></small>
+
                             <label class="cxh-label">附加请求体参数（YAML 对象）</label>
                             <textarea id="cxh_include_body" class="text_pole textarea_compact cxh-mono" rows="3"
                                 placeholder="top_k: 20&#10;repetition_penalty: 1.1"></textarea>
@@ -111,9 +113,11 @@
                             <textarea id="cxh_exclude_body" class="text_pole textarea_compact cxh-mono" rows="3"
                                 placeholder="- frequency_penalty&#10;- presence_penalty"></textarea>
 
-                            <label class="cxh-label">附加请求头（YAML 对象）</label>
-                            <textarea id="cxh_include_headers" class="text_pole textarea_compact cxh-mono" rows="3"
-                                placeholder="X-Custom-Header: value"></textarea>
+                            <div id="cxh_include_headers_group">
+                                <label class="cxh-label">附加请求头（YAML 对象）</label>
+                                <textarea id="cxh_include_headers" class="text_pole textarea_compact cxh-mono" rows="3"
+                                    placeholder="X-Custom-Header: value"></textarea>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -160,7 +164,7 @@
                 <input id="cxh_diagnostics_enabled" type="checkbox" />
                 启用详细中断排查（仅最近一条保存到本机）
             </label>
-            <small class="cxh-hint">下方始终展示普通请求与重写的最近 10 条简要日志（渠道、模型、HTTP 状态及脱敏错误），刷新后清空、不写入本机。详细中断排查默认关闭，开启后记录参数、耗时和结束原因；仅最近一次保存到本机，每天 06:00 清理，可导出 JSON。不记录正文、思考或认证请求头。</small>
+            <small class="cxh-hint">详细中断排查默认关闭：关闭时不包装 fetch，普通请求完全走原生链路，仅在内存中展示最近 10 条重写日志。开启后观测匹配当前连接的请求参数、耗时和结束原因；仅最近一次保存到本机，每天 06:00 清理，可导出 JSON。不记录正文、思考或认证请求头。</small>
             <textarea id="cxh_diagnostics_output" class="text_pole cxh-diagnostics-output" rows="12" readonly aria-label="连接与重写简要日志" placeholder="暂无日志"></textarea>
             <div class="cxh-diagnostics-actions">
                 <button id="cxh_diagnostics_export" type="button" class="menu_button" disabled>导出日志</button>

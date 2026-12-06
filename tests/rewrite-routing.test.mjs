@@ -96,3 +96,27 @@ test('rewrite lifecycle updates one row instead of leaking pending entries', () 
     assert.equal(records[0].model, 'model-x');
     assert.equal(records[0].automatic, false);
 });
+
+test('rewriteDiagnosticMetadata reports main connection name for initial requests when provided', () => {
+    assert.deepEqual(rewriteDiagnosticMetadata(null, '主力连接'), { phase: 'initial', connectionName: '主力连接' });
+});
+
+test('safeRewriteError and createRewriteDiagnostics redact api_key, x-api-key, password, cookie and custom secrets', () => {
+    const raw = 'api_key="KEY_A" x-api-key: KEY_B password=PASS_C\nCookie: sid=COOKIE_D; a=1\nSet-Cookie: tk=COOKIE_E; Path=/\ncustom MY_SECRET_XYZ';
+    const cleaned = safeRewriteError(raw, ['MY_SECRET_XYZ', '1']);
+    for (const leaked of ['KEY_A', 'KEY_B', 'PASS_C', 'COOKIE_D', 'COOKIE_E', 'MY_SECRET_XYZ']) {
+        assert.equal(cleaned.includes(leaked), false, `leaked: ${leaked}`);
+    }
+    // Short value '1' must not corrupt normal text.
+    assert.equal(safeRewriteError('HTTP 401 failed', ['1']), 'HTTP 401 failed');
+
+    const log = createRewriteDiagnostics({ getSecrets: () => ['TOP_SECRET_999'] });
+    const err = new Error('upstream failed TOP_SECRET_999 x-api-key=KEY_Z');
+    err.stack = 'Error: TOP_SECRET_999\n    at send (app.js:1:1)';
+    log.record({ rewriteId: 'rw-sec', outcome: 'failed', error: err });
+    const latest = log.latest();
+    assert.equal(latest.error.includes('TOP_SECRET_999'), false);
+    assert.equal(latest.error.includes('KEY_Z'), false);
+    assert.equal(latest.stack.includes('TOP_SECRET_999'), false);
+});
+

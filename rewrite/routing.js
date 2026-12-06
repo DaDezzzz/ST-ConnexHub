@@ -1,3 +1,5 @@
+import { clonePlain } from '../utils.js';
+
 export const REWRITE_REQUEST = Symbol.for('connexHub.rewrite.request');
 
 export function nativeSource(conn, sources) {
@@ -10,7 +12,7 @@ export function resolveRewriteConnection(setting, connections, mainId) {
     if (!conn) throw new Error('重写连接不存在，请在 ConnexHub 中重新选择');
     if (!String(conn.endpoint || '').trim()) throw new Error('重写连接尚未填写端点');
     if (!String(conn.model || '').trim() && !String(setting?.model || '').trim()) throw new Error('重写连接尚未填写模型');
-    return { conn: structuredClone(conn), model: String(setting?.model || '').trim() || String(conn.model || '').trim() };
+    return { conn: clonePlain(conn), model: String(setting?.model || '').trim() || String(conn.model || '').trim() };
 }
 
 // Manual and automatic rewriting share the same optional second API route.
@@ -31,8 +33,10 @@ export function applyRewriteMetadata(body, conn, model, sources) {
 
 // Attribution is explicit: symbols never reach JSON, so the diagnostic layer is told
 // which request window is active instead of inspecting the serialized body.
-export function rewriteDiagnosticMetadata(context) {
-    if (!context) return { phase: 'initial' };
+export function rewriteDiagnosticMetadata(context, mainConnectionName) {
+    if (!context) {
+        return mainConnectionName ? { phase: 'initial', connectionName: mainConnectionName } : { phase: 'initial' };
+    }
     const metadata = { phase: 'rewrite', rewriteId: context.rewriteId, connectionName: context.connectionName };
     if (typeof context.automatic === 'boolean') metadata.automatic = context.automatic;
     return metadata;

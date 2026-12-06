@@ -1,3 +1,5 @@
+import { clonePlain } from './utils.js';
+
 // Browser-only diagnostics. No SillyTavern imports, storage, timers or network requests.
 const GENERATE_PATH = '/api/backends/chat-completions/generate';
 const BUFFER_LIMIT = 64 * 1024;
@@ -21,11 +23,14 @@ const USAGE_KEYS = ['prompt_tokens', 'completion_tokens', 'total_tokens', 'input
 const FINISH_REASONS = new Set(['stop', 'length', 'end_turn', 'max_tokens', 'tool_calls',
     'function_call', 'tool_use', 'stop_sequence', 'pause_turn', 'refusal', 'content_filter', 'safety']);
 
-function clonePlain(value) {
-    return typeof globalThis.structuredClone === 'function'
-        ? globalThis.structuredClone(value)
-        : JSON.parse(JSON.stringify(value));
-}
+const MIN_SECRET_LENGTH = 4;
+const SENSITIVE_HEADER_RE = /(?:auth|key|token|secret|pass|cookie|credential|session|csrf|signature)/i;
+const SAFE_HEADER_RE = /^(?:content-type|accept|accept-encoding|accept-language|content-length|cache-control|pragma|user-agent|origin|referer|host|connection|upgrade-insecure-requests|sec-fetch-.*|anthropic-version|x-title|http-referer)$/i;
+const SAFE_LITERAL_VALUES = new Set([
+    'application/json', 'application/octet-stream', 'text/event-stream', 'text/plain',
+    'text/html', 'utf-8', 'gzip', 'deflate', 'br', '*/*', 'keep-alive', 'close',
+    'no-cache', 'no-store', 'true', 'false', 'null', '2023-06-01',
+]);
 
 function parameters(body) {
     const result = {};
@@ -72,11 +77,21 @@ function safeEndpoint(value, clean) {
 function makeRedactor(body, init, extraSecrets) {
     const secrets = new Set();
     const privateText = new Set();
-    const addSecret = value => {
-        if (typeof value === 'string' && value && secrets.size < 256) {
-            secrets.add(value);
-            const bearer = /^Bearer\s+(.+)$/i.exec(value);
-            if (bearer) secrets.add(bearer[1]);
+    const addSecret = (value, { minLength = MIN_SECRET_LENGTH } = {}) => {
+        if (typeof value !== 'string' || secrets.size >= 256) return;
+        const trimmed = value.trim();
+        if (trimmed.length < minLength) return;
+        const lower = trimmed.toLowerCase();
+        if (SAFE_LITERAL_VALUES.has(lower) || SAFE_LITERAL_VALUES.has(lower.split(';')[0].trim())) return;
+        secrets.add(trimmed);
+        const bearer = /^Bearer\s+(.+)$/i.exec(trimmed);
+        if (bearer && bearer[1].trim().length >= minLength) secrets.add(bearer[1].trim());
+    };
+    const addCookieParts = raw => {
+        if (typeof raw !== 'string') return;
+        for (const segment of raw.split(';')) {
+            const eq = segment.indexOf('=');
+            if (eq >= 0) addSecret(segment.slice(eq + 1));
         }
     };
     for (const value of extraSecrets || []) addSecret(value);
@@ -84,9 +99,20 @@ function makeRedactor(body, init, extraSecrets) {
     addSecret(body.secret_id);
     for (const line of String(body.custom_include_headers || '').split('\n')) {
         const colon = line.indexOf(':');
-        if (colon >= 0) addSecret(line.slice(colon + 1).trim().replace(/^['"]|['"]$/g, ''));
+        if (colon < 0) continue;
+        const name = line.slice(0, colon).trim();
+        if (!name || SAFE_HEADER_RE.test(name)) continue;
+        const rawVal = line.slice(colon + 1).trim().replace(/^['"]|['"]$/g, '');
+        addSecret(rawVal);
+        if (/cookie/i.test(name)) addCookieParts(rawVal);
     }
-    if (init.headers) new Headers(init.headers).forEach(value => addSecret(value));
+    if (init.headers) {
+        new Headers(init.headers).forEach((value, name) => {
+            if (!name || SAFE_HEADER_RE.test(name) || !SENSITIVE_HEADER_RE.test(name)) return;
+            addSecret(value);
+            if (/cookie/i.test(name)) addCookieParts(value);
+        });
+    }
     for (const value of [body.custom_url, body.reverse_proxy]) {
         try {
             const url = new URL(value);
@@ -109,15 +135,17 @@ function makeRedactor(body, init, extraSecrets) {
         let text = String(value ?? '');
         // Error messages sometimes echo the supplied credentials or request text.
         for (const mask of masks) text = text.split(mask).join('[redacted]');
+        // Cookie / Set-Cookie headers can carry semicolon-delimited attributes on one line.
+        text = text.replace(/((?:^|[\r\n])\s*(?:set-cookie|cookie)\s*:\s*)[^\r\n]+/gi, '$1[redacted]');
         // JSON/YAML credentials can contain spaces and quoted keys; mask whole values before token patterns.
-        text = text.replace(/((?:api[_-]?key|authorization|password|token|secret)["']?\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)/gi, '$1[redacted]');
+        text = text.replace(/((?:x-api-key|api[_-]?key|authorization|proxy[_-]?password|password|token|secret|set-cookie|cookie)["']?\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}]+)/gi, '$1[redacted]');
         text = text.replace(/https?:\/\/[^\s<>"']+/gi, url => {
             try { const parsed = new URL(url); return parsed.origin + parsed.pathname; }
             catch { return '[url]'; }
         });
         text = text.replace(/\bBearer\s+[^\s,;"']+/gi, 'Bearer [redacted]')
             .replace(/\b(?:sk-[\w-]+|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, '[redacted]')
-            .replace(/((?:api[_-]?key|authorization|password|token|secret)\s*[=:]\s*)[^\s,;]+/gi, '$1[redacted]')
+            .replace(/((?:x-api-key|api[_-]?key|authorization|proxy[_-]?password|password|token|secret|set-cookie|cookie)\s*[=:]\s*)[^\s,;]+/gi, '$1[redacted]')
             .replace(/((?:messages|prompt|input|content|system|thinking)["']?\s*[=:]\s*)[\s\S]*/gi, '$1[omitted]');
         return text.slice(0, 768);
     };
