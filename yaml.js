@@ -24,11 +24,32 @@ function unescapeDoubleQuoted(raw) {
 
 function unquoteScalar(raw) {
     const trimmed = String(raw ?? '').trim();
-    if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-        return { value: unescapeDoubleQuoted(trimmed.slice(1, -1)), quoted: true };
+    if (trimmed.startsWith('"')) {
+        let escaped = false;
+        for (let i = 1; i < trimmed.length; i++) {
+            const ch = trimmed[i];
+            if (escaped) { escaped = false; continue; }
+            if (ch === '\\') { escaped = true; continue; }
+            if (ch === '"') {
+                const rest = trimmed.slice(i + 1);
+                if (!rest || /^\s+#.*$/.test(rest)) {
+                    return { value: unescapeDoubleQuoted(trimmed.slice(1, i)), quoted: true };
+                }
+                break;
+            }
+        }
     }
-    if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
-        return { value: trimmed.slice(1, -1).replace(/''/g, "'"), quoted: true };
+    if (trimmed.startsWith("'")) {
+        for (let i = 1; i < trimmed.length; i++) {
+            if (trimmed[i] === "'") {
+                if (trimmed[i + 1] === "'") { i++; continue; }
+                const rest = trimmed.slice(i + 1);
+                if (!rest || /^\s+#.*$/.test(rest)) {
+                    return { value: trimmed.slice(1, i).replace(/''/g, "'"), quoted: true };
+                }
+                break;
+            }
+        }
     }
     // Strip inline YAML comments on unquoted scalars only when preceded by whitespace.
     const unquoted = trimmed.replace(/\s+#.*$/, '').trim();

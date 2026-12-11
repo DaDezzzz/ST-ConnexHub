@@ -141,7 +141,8 @@ test('P1-4: normal request clears all 8 native oai_settings residual fields and 
     assert.equal(Object.hasOwn(oaiData, 'proxy_password'), false);
     assert.equal(Object.hasOwn(oaiData, 'secret_id'), false);
     assert.equal(Object.hasOwn(oaiData, 'custom_include_body'), false);
-    assert.equal(Object.hasOwn(oaiData, 'custom_exclude_body'), false);
+    assert.equal(oaiData.custom_exclude_body.includes('max_tokens'), false);
+    assert.equal(oaiData.custom_exclude_body.includes('- top_p'), true);
     assert.equal(Object.hasOwn(oaiData, 'custom_prompt_post_processing'), false);
     assert.equal(Object.hasOwn(oaiData, 'top_p'), false);
     assert.equal(oaiData.custom_include_headers.includes('NATIVE_ST_LEAK'), false);
@@ -236,4 +237,19 @@ test('P2-10: rewrite modelCache stays isolated from main connection availableMod
     assert.equal(Object.hasOwn(store.rewrite.modelCache, 'c1'), false);
     assert.equal(store.rewrite.connectionId, '');
     assert.equal(store.selectedConnectionId, null);
+});
+
+test('EGM audit regressions: quoted inline YAML comments & keyless OpenAI fetchModels', () => {
+    const obj = parseYamlObject('X-Foo: "bar" # trailing note\nX-Hash: "a#b" # ok\nX-Single: \'val\'\'s\' # note', { coerce: false });
+    assert.equal(obj['X-Foo'], 'bar');
+    assert.equal(obj['X-Hash'], 'a#b');
+    assert.equal(obj['X-Single'], "val's");
+
+    const keylessOai = { format: 'openai', endpoint: 'http://127.0.0.1:11434/v1', apiKey: '', includeHeaders: '' };
+    const backendBody = buildFetchModelsBackendBody(keylessOai, 'http://127.0.0.1:11434/v1', SOURCES);
+    assert.equal(backendBody.custom_url, 'http://127.0.0.1:11434/v1');
+    assert.equal(backendBody.custom_include_headers, '');
+
+    const keylessClaude = { format: 'claude', endpoint: 'https://claude.invalid', apiKey: '', includeHeaders: '' };
+    assert.throws(() => buildFetchModelsBackendBody(keylessClaude, 'https://claude.invalid', SOURCES), /API Key/);
 });

@@ -50,6 +50,9 @@ let mainModelDropdown = null;
 let rewriteModelDropdown = null;
 let statusResizeObserver = null;
 let rewriteModelCacheKey = '';
+let draftModels = [];
+let mainFetchSeq = 0;
+let rewriteFetchSeq = 0;
 
 const rewriteRouter = createRewriteRouter({
     oaiSettings: oai_settings,
@@ -171,12 +174,17 @@ export async function cleanupPluginData() {
             console.warn(`${LOG} dom cleanup warn`, err);
         }
 
-        // 4. 清除本机独立诊断存储（不触碰原生设置）
+        // 4. 清除本机独立诊断存储及残留临时会话锚点（不触碰原生设置）
         try {
             localStorage.removeItem('connexHub.rewrite.diagnostics.v1');
             localStorage.removeItem('connexHub.diagnostics.logs.v1');
             localStorage.removeItem('connexHub.diagnostics.enabled.v1');
         } catch { /* 浏览器禁用存储时无需阻塞其余清理。 */ }
+        try {
+            for (const key of Object.keys(sessionStorage)) {
+                if (key.startsWith('st.auto-rewrite.pending:')) sessionStorage.removeItem(key);
+            }
+        } catch { /* ignore */ }
 
         // 5. 防御性清理历史版本可能在酒馆密钥库残留的 ConnexHub 标记条目
         try {
@@ -381,11 +389,17 @@ function saveFromEditor() {
     }
     const id = $('#cxh_conn_select').val();
     let conn = getConn(id);
+    const isNew = !conn;
     if (!conn) {
         conn = DEFAULT_CONNECTION();
         getConnections().push(conn);
     }
     Object.assign(conn, data);
+    if (isNew && draftModels.length) {
+        conn.availableModels = draftModels.slice();
+        conn.lastFetched = Date.now();
+    }
+    draftModels = [];
     getStore().selectedConnectionId = conn.id;
     saveSettingsDebounced();
     renderConnSelect();
@@ -427,6 +441,8 @@ function bindEvents() {
     $(document).on('click.cxh', '#cxh_rewrite_fetch_models', async function () {
         const conn = rewriteModelConnection();
         if (!conn) { $('#cxh_rewrite_model_status').text('请先选择并保存一个连接'); return; }
+        const targetId = conn.id;
+        const seq = ++rewriteFetchSeq;
         const icon = $(this).find('i');
         icon.addClass('fa-spin');
         $('#cxh_rewrite_model_status').text(`正在从 ${conn.name || '(未命名)'} 获取模型…`);
@@ -436,14 +452,19 @@ function bindEvents() {
                 getRequestHeaders,
                 warn: console.warn.bind(console),
             });
-            setRewriteModelCandidates(getStore(), conn.id, models);
-            rewriteModelCacheKey = conn.id;
-            rewriteModelDropdown?.setModels(models);
+            if (disposed || !extension_settings[NS]) return;
+            setRewriteModelCandidates(getStore(), targetId, models);
             saveSettingsDebounced();
-            $('#cxh_rewrite_model_status').text(`已获取 ${models.length} 个模型`);
-            rewriteModelDropdown?.open({ keyword: '' });
+            if (seq === rewriteFetchSeq && rewriteModelConnection()?.id === targetId) {
+                rewriteModelCacheKey = targetId;
+                rewriteModelDropdown?.setModels(models);
+                $('#cxh_rewrite_model_status').text(`已获取 ${models.length} 个模型`);
+                rewriteModelDropdown?.open({ keyword: '' });
+            }
         } catch (error) {
-            $('#cxh_rewrite_model_status').text(`获取失败：${error.message || error}`);
+            if (!disposed && seq === rewriteFetchSeq) {
+                $('#cxh_rewrite_model_status').text(`获取失败：${error.message || error}`);
+            }
         } finally { icon.removeClass('fa-spin'); }
     });
 
@@ -474,15 +495,17 @@ function bindEvents() {
 
     // 选中即生效：切换下拉 = 切换当前连接
     $(document).on('change.cxh', '#cxh_conn_select', function () {
+        draftModels = [];
         const id = String($(this).val() || '');
         getStore().selectedConnectionId = id || null;
         saveSettingsDebounced();
         fillEditor(getConn(id));
-        if (id) syncSourceForConn(id);
+        if (id && getStore().viewMode === 'cxh') syncSourceForConn(id);
         syncRewriteModelCache();
         rewriteController?.refresh();
     });
     $(document).on('click.cxh', '#cxh_btn_new', function () {
+        draftModels = [];
         $('#cxh_conn_select').val('');
         fillEditor(null);
         setStatus('新建连接：填写后点保存', 'info');
@@ -537,6 +560,8 @@ function bindEvents() {
     });
     $(document).on('click.cxh', '#cxh_btn_fetch_models', async function () {
         const $icon = $(this).find('i');
+        const targetId = String($('#cxh_conn_select').val() || '');
+        const seq = ++mainFetchSeq;
         const conn = draftConn();
         if (!String(conn.endpoint || '').trim()) { setStatus('请先填写端点 URL', 'err'); return; }
         setStatus('获取模型中…');
@@ -547,16 +572,23 @@ function bindEvents() {
                 getRequestHeaders,
                 warn: console.warn.bind(console),
             });
-            const saved = getConn($('#cxh_conn_select').val());
+            if (disposed || !extension_settings[NS]) return;
+            const saved = targetId ? getConn(targetId) : null;
             if (saved) {
                 saved.availableModels = list;
                 saved.lastFetched = Date.now();
                 saveSettingsDebounced();
+            } else if (String($('#cxh_conn_select').val() || '') === '') {
+                draftModels = list.slice();
             }
-            renderModelSelect({ ...conn, availableModels: list });
-            setStatus(`已获取 ${list.length} 个模型`, 'ok');
+            if (seq === mainFetchSeq && String($('#cxh_conn_select').val() || '') === targetId) {
+                renderModelSelect({ ...conn, availableModels: list });
+                setStatus(`已获取 ${list.length} 个模型`, 'ok');
+            }
         } catch (err) {
-            setStatus(`获取失败：${err.message}`, 'err');
+            if (!disposed && seq === mainFetchSeq) {
+                setStatus(`获取失败：${err.message}`, 'err');
+            }
         } finally {
             $icon.removeClass('fa-spin');
         }
@@ -618,9 +650,15 @@ function applyViewMode() {
 }
 
 function setViewMode(mode) {
-    getStore().viewMode = mode === 'native' ? 'native' : 'cxh';
+    const next = mode === 'native' ? 'native' : 'cxh';
+    getStore().viewMode = next;
     saveSettingsDebounced();
     applyViewMode();
+    if (next === 'cxh') {
+        const id = getStore().selectedConnectionId;
+        if (id) syncSourceForConn(id);
+    }
+    rewriteController?.onViewModeChanged?.();
 }
 
 // ── 入口 ────────────────────────────────────────────────────
@@ -692,6 +730,7 @@ jQuery(async () => {
         getSettings: getRewriteSettings,
         getConnections,
         getMainConnectionId: () => getStore().selectedConnectionId,
+        isViewActive: () => !disposed && Boolean(extension_settings[NS]?.enabled) && extension_settings[NS]?.viewMode === 'cxh',
         beginRoute: beginRewriteRoute,
         getActiveConnection: getSelectedConn,
         onConnectionChange: () => syncRewriteModelCache(true),

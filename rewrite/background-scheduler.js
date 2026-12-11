@@ -69,6 +69,8 @@ export function backgroundDelay(milliseconds) {
             } catch {
                 delayUnsupported = true;
                 cleanupDelayWorker();
+                fallbackPendingDelaysToTimers();
+                return;
             }
         }
         entry.timer = setTimeout(complete, duration);

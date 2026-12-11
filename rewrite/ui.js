@@ -3,7 +3,6 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
     let bar;
     let observer;
     let frame;
-    let clock;
     let shown;
     let disposed = false;
     let lastOptionSignature = null;
@@ -100,7 +99,7 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
         const host = view.reply && document.querySelector(`#chat > .mes[mesid="${view.reply.index}"]`);
         const block = host?.querySelector(':scope > .mes_block');
         if (bar?.parentElement && bar.parentElement !== block) bar.remove();
-        if (!host || !block) { clearInterval(clock); clock = null; return; }
+        if (!host || !block) return;
         if (!bar) bar = makeBar();
         if (bar.parentElement !== block) block.append(bar);
         const rewrite = bar.querySelector('[data-rewrite]');
@@ -117,8 +116,6 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
         const caption = view.busy ? view.status
             : view.blocker || (view.link?.original ? '原稿' : view.link ? '重写稿' : '');
         bar.querySelector('[data-caption]').textContent = caption;
-        if (view.busy && !clock) clock = setInterval(refresh, 1000);
-        if (!view.busy && clock) { clearInterval(clock); clock = null; }
     }
 
     function install() {
@@ -172,8 +169,6 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
             observer?.disconnect();
             observer = null;
             if (frame) { cancelAnimationFrame(frame); frame = null; }
-            clearInterval(clock);
-            clock = null;
             bar?.remove();
             bar = null;
             lastOptionSignature = null;

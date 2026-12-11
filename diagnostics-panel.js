@@ -223,9 +223,13 @@ export function mountDiagnosticsPanel(root, { shouldRecord, getSecrets, getReque
     root.addEventListener('click', click);
     // Flush only safe metadata on page exit; do not stop or cancel the underlying stream.
     const flush = () => { if (detailed && logger.persistentCount) store.save(logger.getPersistentRecords().slice(-1)); };
+    const onVisibilityChange = () => {
+        if (root.ownerDocument.hidden) return;
+        resume();
+    };
     host.addEventListener?.('pagehide', flush);
     host.addEventListener?.('pageshow', resume);
-    root.ownerDocument.addEventListener?.('visibilitychange', resume);
+    root.ownerDocument.addEventListener?.('visibilitychange', onVisibilityChange);
     if (detailed) {
         try {
             logger.enable();
@@ -245,7 +249,7 @@ export function mountDiagnosticsPanel(root, { shouldRecord, getSecrets, getReque
             root.removeEventListener('click', click);
             host.removeEventListener?.('pagehide', flush);
             host.removeEventListener?.('pageshow', resume);
-            root.ownerDocument.removeEventListener?.('visibilitychange', resume);
+            root.ownerDocument.removeEventListener?.('visibilitychange', onVisibilityChange);
             if (resetTimer !== null) host.clearTimeout?.(resetTimer);
             logger.disable();
             detailed = false;

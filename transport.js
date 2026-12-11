@@ -214,8 +214,12 @@ export function applyActiveConnection(generateData, { store, router, sources }) 
         if (conn.includeBody?.trim()) {
             generateData.custom_include_body = conn.includeBody;
         }
-        for (const k of getExcludeKeys(conn)) {
-            if (!PROTECTED_KEYS.has(k) && k in generateData) delete generateData[k];
+        const excludes = [...getExcludeKeys(conn)].filter(k => !PROTECTED_KEYS.has(k));
+        if (excludes.length) {
+            generateData.custom_exclude_body = serializeYamlList(excludes);
+        }
+        for (const k of excludes) {
+            if (k in generateData) delete generateData[k];
         }
     } else {
         generateData.reverse_proxy = normalized.url;
@@ -258,16 +262,14 @@ export function buildRequestMetadata(body, { store, router }) {
  * Build backend `/status` payload for model listing using escape-safe YAML headers.
  */
 export function buildFetchModelsBackendBody(conn, baseUrl, sources) {
-    if (!conn.apiKey) throw new Error('请先填写 API Key');
+    if (conn.format === 'claude' && !conn.apiKey) throw new Error('请先填写 API Key');
     const authMap = conn.format === 'claude'
         ? {
             'x-api-key': conn.apiKey,
             Authorization: `Bearer ${conn.apiKey}`,
             'anthropic-version': '2023-06-01',
         }
-        : {
-            Authorization: `Bearer ${conn.apiKey}`,
-        };
+        : (conn.apiKey ? { Authorization: `Bearer ${conn.apiKey}` } : {});
     let headersYaml = serializeYamlHeaders(authMap);
     if (conn.includeHeaders?.trim()) {
         const extra = parseYamlObject(conn.includeHeaders, { coerce: false });
@@ -302,13 +304,13 @@ export async function fetchModelsViaBackend(conn, baseUrl, { sources, getRequest
 }
 
 export async function fetchModelsDirect(conn, baseUrl, fmt, { fetchImpl = fetch } = {}) {
-    if (!conn.apiKey) throw new Error('请先填写 API Key');
+    if (conn.format === 'claude' && !conn.apiKey) throw new Error('请先填写 API Key');
     const headers = { Accept: 'application/json' };
     if (conn.format === 'claude') {
         headers['x-api-key'] = conn.apiKey;
         headers['anthropic-version'] = '2023-06-01';
         headers['anthropic-dangerous-direct-browser-access'] = 'true';
-    } else {
+    } else if (conn.apiKey) {
         headers.Authorization = `Bearer ${conn.apiKey}`;
     }
     const url = baseUrl.replace(/\/+$/, '') + fmt.modelUrlSuffix;

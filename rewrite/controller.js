@@ -50,6 +50,8 @@ let sequence = 0;
 // Set in capture phase when the stop came from the person (stop button, Esc)
 // rather than from another extension calling stopGeneration() mid-stream.
 let userStopRequested = false;
+let userStopRequestedAt = 0;
+const USER_STOP_TTL_MS = 500;
 let mvuReadyAt = 0;
 // Cards that truncate their own stream (regex cutoff, context guards, auto
 // continue) rewrite the message a few hundred ms after the stream ends. Anything
@@ -70,6 +72,7 @@ let status = '等待下一次生成';
 let deps;
 const subscriptions = [];
 const settings = () => deps.getSettings();
+const isViewActive = () => (typeof deps?.isViewActive === 'function' ? Boolean(deps.isViewActive()) : true);
 const feedbackText = () => [settings().baseFeedback || DEFAULT_FEEDBACK, settings().feedback]
     .filter(text => text && text.trim()).join('\n\n');
 
@@ -106,13 +109,25 @@ function isElementVisible(el) {
     return Boolean(el.offsetParent);
 }
 
+function markUserStopRequested() {
+    userStopRequested = true;
+    userStopRequestedAt = Date.now();
+}
+
+function consumeUserStopRequested() {
+    const active = userStopRequested && (Date.now() - userStopRequestedAt) <= USER_STOP_TTL_MS;
+    userStopRequested = false;
+    userStopRequestedAt = 0;
+    return active;
+}
+
 function onStopClickCapture(event) {
-    if (event.target?.closest?.('#mes_stop')) userStopRequested = true;
+    if (event.target?.closest?.('#mes_stop')) markUserStopRequested();
 }
 
 function onStopKeydownCapture(event) {
     if (event.key !== 'Escape') return;
-    if (isElementVisible(document.getElementById('mes_stop'))) userStopRequested = true;
+    if (isElementVisible(document.getElementById('mes_stop'))) markUserStopRequested();
 }
 
 /**
@@ -183,9 +198,12 @@ function matches(attempt, ctx = getContext(), checkText = true) {
     // sanitiser extensions rebuild the message object (MESSAGE_UPDATED) while the
     // rewrite is queued, which used to invalidate an otherwise valid attempt.
     const message = ctx.chat[attempt.index];
-    return currentChatKey(ctx) === attempt.key && isSingleChat(ctx)
-        && Boolean(message) && !message.is_user && !message.is_system
-        && (message.swipe_id ?? 0) === attempt.swipeId && (!checkText || message.mes === attempt.text);
+    if (!message || currentChatKey(ctx) !== attempt.key || !isSingleChat(ctx)) return false;
+    if (message.is_user || message.is_system) return false;
+    if ((message.swipe_id ?? 0) !== attempt.swipeId) return false;
+    if (checkText && message.mes !== attempt.text) return false;
+    const latest = replyCandidate(ctx, attempt.key);
+    return !latest || latest.index === attempt.index;
 }
 
 function latestReply(ctx = getContext()) {
@@ -231,9 +249,12 @@ function replyCandidate(ctx = getContext(), key = currentChatKey(ctx)) {
 
 function view() {
     const ctx = getContext();
-    const reply = running && currentChatKey(ctx) === running.key && ctx.chat[running.index] === running.source
-        ? liveReply(running) ?? { ...running.attempt, message: running.source, preview: !running.cancelled }
-        : latestReply(ctx);
+    const active = isViewActive();
+    const reply = !active
+        ? null
+        : (running && currentChatKey(ctx) === running.key && ctx.chat[running.index] === running.source
+            ? liveReply(running) ?? { ...running.attempt, message: running.source, preview: !running.cancelled }
+            : latestReply(ctx));
     const saved = reply?.message.extra?.[REVISION];
     const blocker = rewriteBlocker(ctx);
     return {
@@ -268,7 +289,7 @@ async function openVersions() {
 }
 
 function manualRewrite(attempt) {
-    if (!attempt || running || arming) return;
+    if (!isViewActive() || !attempt || running || arming) return;
     const ctx = getContext();
     const reply = latestReply(ctx);
     if (!reply || !matches(attempt, ctx, false) || !isIdle(ctx) || composerBusy()) {
@@ -297,7 +318,7 @@ function subscribe(type, handler) {
 }
 
 function queue() {
-    if (!installed || !settings().auto || !pending || running || arming) return;
+    if (!installed || !isViewActive() || !settings().auto || !pending || running || arming) return;
     scheduler?.request();
 }
 
@@ -319,7 +340,7 @@ function autoRewriteNotBefore(attempt) {
  * only when the candidate really changed, so double arming is harmless.
  */
 function armReply(type) {
-    if (running || arming || !settings().auto || !cycle?.eligible || cycle.attempted) return;
+    if (!isViewActive() || running || arming || !settings().auto || !cycle?.eligible || cycle.attempted) return;
     // Quiet/impersonate generations never produce a chat reply of their own.
     if (type === 'first_message' || type === 'quiet' || type === 'impersonate') return;
     const ctx = getContext();
@@ -342,7 +363,7 @@ function armReply(type) {
 }
 
 function drainQueue() {
-    if (!installed || !settings().auto || !pending || running || arming) return;
+    if (!installed || !isViewActive() || !settings().auto || !pending || running || arming) return;
     const attempt = pending;
     const ctx = getContext();
     if (!cycle || cycle.id !== attempt.cycleId || cycle.attempted || !matches(attempt, ctx, false)) {
@@ -411,7 +432,7 @@ function appendFeedback(ctx, text, job) {
 }
 
 async function rewrite(attempt, automatic = true, notice = null) {
-    if (running || arming) { notice?.finish(false); return; }
+    if (!isViewActive() || running || arming) { notice?.finish(false); return; }
     const initialCtx = getContext();
     const feedback = feedbackText();
     if (!feedback) { notice?.finish(false); setStatus('当前没有可用的修改意见'); return; }
@@ -438,14 +459,14 @@ async function rewrite(attempt, automatic = true, notice = null) {
         if (Date.now() < readyAt()) setStatus('等待截断收尾');
         for (let guard = 0; Date.now() < readyAt() && guard < 20; guard++) {
             await backgroundDelay(Math.max(50, readyAt() - Date.now()));
-            if (!installed || armingCancelled || !matches(attempt, getContext(), false)) {
+            if (!installed || !isViewActive() || armingCancelled || !matches(attempt, getContext(), false)) {
                 notice?.finish(false);
                 setStatus('等待期间回复已变化');
                 return;
             }
         }
         const ctx = getContext();
-        if (!installed || armingCancelled || !matches(attempt, ctx, false) || !isIdle(ctx) || composerBusy()) {
+        if (!installed || !isViewActive() || armingCancelled || !matches(attempt, ctx, false) || !isIdle(ctx) || composerBusy()) {
             notice?.finish(false);
             return;
         }
@@ -619,6 +640,7 @@ async function rewrite(attempt, automatic = true, notice = null) {
         if (running === job) running = null;
         ui?.sync();
         ui?.refresh();
+        if (installed && job.cancelled) void recoverInterrupted();
     }
 }
 
@@ -633,9 +655,30 @@ async function recoverInterrupted() {
     ui?.refresh();
 }
 
+function onViewModeChanged() {
+    if (!installed) return;
+    if (!isViewActive()) {
+        clearPending();
+        cycle = null;
+        if (arming) {
+            armingCancelled = true;
+            disposeBackgroundDelays();
+        }
+        if (running) {
+            running.cancelled = true;
+            running.timing.finishedAt ??= Date.now();
+            clearInplacePrompts(running);
+            running.route?.release();
+            disposeBackgroundDelays();
+        }
+    }
+    ui?.sync();
+    ui?.refresh();
+}
+
 export function createRewriteController(dependencies) {
     deps = dependencies;
-    return { enable, disable, refresh: () => { ui?.sync(); ui?.refresh(); } };
+    return { enable, disable, onViewModeChanged, refresh: () => { ui?.sync(); ui?.refresh(); } };
 }
 
 function enable() {
@@ -683,7 +726,7 @@ function enable() {
         if (settings().mvu && mvuBusy()) {
             if (running?.inplace) clearInplacePrompts(running);
             if (running) {
-                running.quietSuspended = true;
+                running.quietDepth = (running.quietDepth || 0) + 1;
                 running.route?.suspend?.();
             }
             return;
@@ -691,7 +734,7 @@ function enable() {
         if (running) {
             if (type === 'quiet') {
                 if (running.inplace) clearInplacePrompts(running);
-                running.quietSuspended = true;
+                running.quietDepth = (running.quietDepth || 0) + 1;
                 running.route?.suspend?.();
                 return;
             }
@@ -700,7 +743,7 @@ function enable() {
                 const toolContinuation = running.nativeStarted && type === 'normal' && ownsInplace(running)
                     && getContext().chat.slice(running.index + 1).some(m => Array.isArray(m.extra?.tool_invocations));
                 if (rootSwipe || toolContinuation) {
-                    running.quietSuspended = false;
+                    running.quietDepth = 0;
                     running.route?.resume?.();
                     running.replyReceived = false;
                     running.nativeStarted = true;
@@ -708,13 +751,18 @@ function enable() {
                     return;
                 }
             }
-            if (!running.generating || !options?.automatic_trigger) {
+            if (running.inplace || !running.generating || !options?.automatic_trigger) {
                 running.cancelled = true;
                 running.timing.finishedAt ??= Date.now();
                 clearInplacePrompts(running);
                 running.route?.release();
                 setStatus('已由其他生成流程接管');
             }
+            return;
+        }
+        if (!isViewActive()) {
+            clearPending();
+            cycle = null;
             return;
         }
         // Quiet/impersonate generations come from other extensions (MVU variable
@@ -732,6 +780,7 @@ function enable() {
             eligible: [undefined, 'normal', 'regenerate', 'swipe'].includes(type) && isSingleChat(getContext()),
         };
         userStopRequested = false;
+        userStopRequestedAt = 0;
         ui?.refresh();
     });
     subscribe(events.MESSAGE_RECEIVED, (id, type) => {
@@ -749,9 +798,9 @@ function enable() {
         armReply(type);
     });
     subscribe(events.GENERATION_ENDED, () => {
-        if (running?.quietSuspended) {
-            running.quietSuspended = false;
-            if (!running.cancelled && running.generating && !running.generationFinished) {
+        if (running?.quietDepth > 0) {
+            running.quietDepth -= 1;
+            if (running.quietDepth === 0 && !running.cancelled && running.generating && !running.generationFinished) {
                 running.route?.resume?.();
             }
             return;
@@ -783,12 +832,10 @@ function enable() {
     });
     subscribe(events.GENERATION_STOPPED, generationId => {
         if (typeof generationId === 'string' && generationId) return;
-        const isUserStop = userStopRequested;
-        // Consume and immediately reset so a real user stop can never taint later stops.
-        userStopRequested = false;
-        if (running?.quietSuspended && !isUserStop) {
-            running.quietSuspended = false;
-            if (!running.cancelled && running.generating && !running.generationFinished) {
+        const isUserStop = consumeUserStopRequested();
+        if (running?.quietDepth > 0 && !isUserStop) {
+            running.quietDepth -= 1;
+            if (running.quietDepth === 0 && !running.cancelled && running.generating && !running.generationFinished) {
                 running.route?.resume?.();
             }
             return;
@@ -851,7 +898,14 @@ function enable() {
     for (const type of [events.MESSAGE_SWIPED, events.MESSAGE_UPDATED, events.MESSAGE_EDITED, events.MESSAGE_DELETED,
         events.CHARACTER_MESSAGE_RENDERED, events.MORE_MESSAGES_LOADED]) subscribe(type, () => ui?.refresh());
     subscribe(events.MESSAGE_SENT, id => {
-        if (running && getContext().chat[Number(id)] !== running.feedback) {
+        const sent = getContext().chat[Number(id)];
+        if (running && sent === running.feedback) return;
+        clearPending();
+        if (arming) {
+            armingCancelled = true;
+            disposeBackgroundDelays();
+        }
+        if (running) {
             running.cancelled = true;
             running.timing.finishedAt ??= Date.now();
             clearInplacePrompts(running);
@@ -898,6 +952,7 @@ function disable() {
         if (job.generating) getContext().stopGeneration();
     }
     userStopRequested = false;
+    userStopRequestedAt = 0;
     const ctx = getContext();
     for (const [type, handler] of subscriptions.splice(0)) ctx.eventSource.removeListener(type, handler);
     $(document).off('.cxhRewriteComposer');
