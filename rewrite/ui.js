@@ -1,3 +1,5 @@
+import { collapsePreAnalysisInDom, restoreCollapsedPreAnalysis } from './analysis.js';
+
 export function createRewriteUI({ getSettings, getView, getConnections, getActiveConnection,
     defaultFeedback, onSettings, onAuto, onConnectionChange, onRewrite, onJump, onVersions, onMutation }) {
     let bar;
@@ -51,7 +53,11 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
         }
         const model = document.getElementById('cxh_rewrite_model');
         if (model && document.activeElement !== model) model.value = settings.model;
-        for (const [id, value] of [['cxh_rewrite_auto', settings.auto], ['cxh_rewrite_mvu', settings.mvu]]) {
+        for (const [id, value] of [
+            ['cxh_rewrite_auto', settings.auto],
+            ['cxh_rewrite_mvu', settings.mvu],
+            ['cxh_rewrite_skip_cot', settings.skipPresetCot !== false],
+        ]) {
             const input = document.getElementById(id);
             if (input) input.checked = Boolean(value);
         }
@@ -96,6 +102,11 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
         if (disposed) return;
         const view = shown = getView();
         sync();
+        if (typeof collapsePreAnalysisInDom === 'function') {
+            collapsePreAnalysisInDom(document.getElementById('chat'), {
+                skipMesId: view.streamingMesId ?? null,
+            });
+        }
         const host = view.reply && document.querySelector(`#chat > .mes[mesid="${view.reply.index}"]`);
         const block = host?.querySelector(':scope > .mes_block');
         if (bar?.parentElement && bar.parentElement !== block) bar.remove();
@@ -129,6 +140,10 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
         bindControl('cxh_rewrite_mvu', 'change', event => {
             const checked = Boolean(event?.target?.checked ?? document.getElementById('cxh_rewrite_mvu')?.checked);
             onSettings?.({ mvu: checked });
+        });
+        bindControl('cxh_rewrite_skip_cot', 'change', event => {
+            const checked = Boolean(event?.target?.checked ?? document.getElementById('cxh_rewrite_skip_cot')?.checked);
+            onSettings?.({ skipPresetCot: checked });
         });
         bindControl('cxh_rewrite_connection', 'change', event => {
             const value = String(event?.target?.value ?? document.getElementById('cxh_rewrite_connection')?.value ?? '');
@@ -169,6 +184,9 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
             observer?.disconnect();
             observer = null;
             if (frame) { cancelAnimationFrame(frame); frame = null; }
+            if (typeof restoreCollapsedPreAnalysis === 'function') {
+                restoreCollapsedPreAnalysis(document.getElementById('chat'));
+            }
             bar?.remove();
             bar = null;
             lastOptionSignature = null;

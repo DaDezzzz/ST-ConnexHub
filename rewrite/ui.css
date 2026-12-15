@@ -13,6 +13,19 @@
 #cxh_rewrite_base { min-height: 12em; resize: vertical; }
 #cxh_rewrite_status { display: block; margin-top: 6px; }
 #cxh_rewrite_model_status:empty { display: none; }
+.cxh-rewrite-analysis { display: block; margin: 8px 0 12px; border: 1px solid var(--SmartThemeBorderColor, rgba(160, 160, 160, .28)); border-left: 3px solid var(--SmartThemeQuoteColor, #c86b54); border-radius: 8px; background: color-mix(in srgb, var(--SmartThemeBlurTintColor, rgba(128, 128, 128, .08)) 65%, transparent); overflow: hidden; }
+.cxh-rewrite-analysis-summary { display: flex; align-items: center; gap: 8px; padding: 7px 12px; cursor: pointer; list-style: none; user-select: none; font-size: .88em; line-height: 1.4; }
+.cxh-rewrite-analysis-summary::-webkit-details-marker { display: none; }
+.cxh-rewrite-analysis-summary::marker { display: none; }
+.cxh-rewrite-analysis[open] > .cxh-rewrite-analysis-summary { border-bottom: 1px solid var(--SmartThemeBorderColor, rgba(160, 160, 160, .22)); }
+.cxh-rewrite-analysis-badge { flex: none; padding: 1px 7px; border-radius: 999px; font-size: .82em; font-weight: 600; color: var(--SmartThemeQuoteColor, #c86b54); border: 1px solid currentColor; opacity: .92; }
+.cxh-rewrite-analysis-meta { opacity: .72; font-size: .86em; }
+.cxh-rewrite-analysis-toggle { margin-left: auto; opacity: .78; font-size: .84em; white-space: nowrap; }
+.cxh-rewrite-analysis-close-label { display: none; }
+.cxh-rewrite-analysis[open] .cxh-rewrite-analysis-open-label { display: none; }
+.cxh-rewrite-analysis[open] .cxh-rewrite-analysis-close-label { display: inline; }
+.cxh-rewrite-analysis-body { padding: 10px 14px 12px; max-height: 55vh; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+.cxh-rewrite-analysis-pre { margin: 0 !important; padding: 0 !important; border: 0 !important; background: transparent !important; font-family: inherit !important; font-size: .92em !important; line-height: 1.68 !important; white-space: pre-wrap !important; word-break: break-word !important; color: inherit !important; overflow: visible !important; }
 @media (pointer: coarse), (hover: none), (max-width: 600px) {
     .cxh-rewrite-bar { justify-content: center; gap: 10px; margin-top: 12px; }
     .cxh-rewrite-bar .menu_button_icon { flex-basis: 40px; width: 40px; min-width: 40px; height: 40px; }

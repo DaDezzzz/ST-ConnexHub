@@ -19,6 +19,8 @@ const files = [
     'diagnostics-panel.js',
     'rewrite/routing.js',
     'rewrite/diagnostics-log.js',
+    'rewrite/analysis.js',
+    'rewrite/stream-guard.js',
     'rewrite/controller.js',
     'rewrite/ui.js',
     'rewrite/inplace-rewrite.js',

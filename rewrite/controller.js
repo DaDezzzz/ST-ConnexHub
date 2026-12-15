@@ -11,30 +11,20 @@ import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuC
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
 import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, feedbackIndexOf, rememberStoppedFallback } from './revisions.js';
+import { hasUsableProse } from './analysis.js';
+import { createStaleStreamGuard } from './stream-guard.js';
 
-// The wording is deliberately split into immutable facts, rewrite quality and
-// text clean-up instead of one "check these" list: a single checklist made the
-// model treat rewriting as proofreading and only swap synonyms. Positive
-// requirements sit next to each prohibition so the model knows what to write
-// rather than only what to avoid.
-export const DEFAULT_FEEDBACK = `请重写上一条回复的正文。以下要求是你重新写作的约束，不是需要输出的检查清单。
-核心目的：只修正确有必要的问题，剧情走向、事件结果与用户意图保持不变，文字表达则重新组织；如无必要不新增未经铺垫的关键设定、人物或事件。
-0.【文风保持】完整延续上一条回复实际呈现的文风与语言习惯，不依据题材标签重新塑造。保持其叙事视角与人称、叙述与对白的比例、句式长短与节奏、修辞浓淡、用词层级、心理描写密度，以及人物已有的称谓、口癖、语气和比喻习惯。重写只修正表达，优化叙述，不得擅自变更文风和语言习惯。
-1.【不可改变】用户意图、已发生的事实与事件结果、角色设定、场景的时间与地点。
-2.【角色认知与叙述限知】角色的心理、回忆、判断、行动和说话，只能依据其实际感知、清醒保留的记忆、被告知的信息或符合已有线索的推断。作者设定、用户发言、世界书或前文向读者披露的信息，不自动等于角色知道。
-3.【人物一致】言行、情绪和关系变化必须有前文依据，符合性格与处境。避免突然转变、脸谱化和过度反应；情绪转折要有触发点，哪怕只是一个动作或一句话。
-4.【用户主权】不替用户角色作出重要决定或完成关键行动；不重复已有内容，不跳过正在进行的事件。
-5.【台词】符合说话者的身份、性格和当下情绪。按日常说话方式写：允许半句、改口、沉默、答非所问；不解释双方都知道的事，不长篇说教，不让不同角色共用一种口吻。
-6.【改写要求】在事实不变的前提下重新组织表达：调整句式长短与信息顺序，段落结构可重排，不照搬原句骨架；台词保留意图重新措辞。改写幅度体现在句式、段落组织和措辞上，不改变文风；不得为了制造差异而调整修辞浓度、语言时代感或叙述口吻。
-7.【叙述克制】保持原文的叙事视角与信息边界，不替角色解释其没有明确表现出的想法、动机、压抑或隐瞒，不把动作翻译成性格总结、心理结论或道德评价。只写实际发生的停顿、视线、动作、语气和台词，让读者自行判断；原文没有依据的心理内容直接删除。
-【文字清理】
-- 每句必须带来新信息、新动作或新反应，删除重复、堆砌和无效修饰。
-- 去AI术语腔：不写情绪的生理机制解释（生理性XX、不受控制地、本能地、条件反射般等），直接写表现，不写机制。
-- 去医学术语：躯干、胸腔、斜方肌等解剖名词，换成背、胸口、肩膀等日常说法。
-- 去美化套话：蝴蝶骨、天鹅颈、青葱玉指等文学化称呼，身体部位用直白名称或朴素形容。
-- 去汇报式旁白：不写「她之所以……是因为……」「从这一刻起……」，动机与心理落在动作、表情和语气里。
-- 保持场景连续、动作清楚、详略得当。
-直接输出重写后的完整正文，从第一个字起就是正文，不含任何说明、清单或前后对比。`;
+// Unified "self-critique in <pre>, then rewrite from scratch" prompt (second-person default).
+// Giving the model an explicit analysis block before writing breaks anchoring on the
+// original draft's phrasing while keeping full SillyTavern context in a single request.
+export const DEFAULT_FEEDBACK = `上一轮正文我不太满意，请重新认真写一遍。
+我不是让你在原稿的架子上润色或替换措辞，而是希望你真正跳出来审视上一稿：
+
+特别是剧情，根据目前的人设、实力差距和现场处境，是不是换另一个走向、或者换一种展开方式会更合适？
+场上的角色真的会像上一稿那样排着队轮流开口、说那些不痛不痒的套话吗？
+回到第二人称现场，“你”真的能看见、听见或提前猜出那些事吗？场上的物品与武器去向、动作和距离经得起推敲吗？
+
+先在 <pre>...</pre> 标签内彻底剖析你的想法（1000～1500字），然后忘掉旧稿的段落顺序和句式，直接输出完整的新正文。`;
 
 const REWRITE_STYLE_HREF = new URL('./ui.css', import.meta.url).href;
 
@@ -47,6 +37,7 @@ let arming = false;
 let armingCancelled = false;
 let scheduler;
 let sequence = 0;
+const staleStreamGuard = typeof createStaleStreamGuard === 'function' ? createStaleStreamGuard() : null;
 // Set in capture phase when the stop came from the person (stop button, Esc)
 // rather than from another extension calling stopGeneration() mid-stream.
 let userStopRequested = false;
@@ -145,19 +136,29 @@ function swipeLooksActive() {
 function rewriteBlocker(ctx = getContext()) {
     if (core.isChatSaving) return '正在保存聊天';
     const stream = ctx.streamingProcessor;
-    // Extensions that stop a reply mid-stream (stream truncation, auto-continue,
-    // context guards) call stopGeneration(), which leaves isStopped/isFinished set
-    // on the processor until core drops it. Treating those flags as "still busy"
-    // kept the queue retrying until the cycle was discarded, so cards whose output
-    // trips such a stopper never got an automatic rewrite.
-    if (stream?.isFinalizing) return '正在完成回复收尾';
-    if (core.is_send_press || (stream && !stream.isStopped && !stream.isFinished)) return '正在生成回复';
+    const swiping = core.swipeState === SWIPE_STATE.SWIPING && swipeLooksActive();
+    if (typeof staleStreamGuard !== 'undefined' && staleStreamGuard) {
+        const streamBlocker = staleStreamGuard.classify(stream, {
+            isSendPress: Boolean(core.is_send_press),
+            isChatSaving: Boolean(core.isChatSaving),
+            isSwiping: swiping,
+        });
+        if (streamBlocker) return streamBlocker;
+    } else {
+        // Extensions that stop a reply mid-stream (stream truncation, auto-continue,
+        // context guards) call stopGeneration(), which leaves isStopped/isFinished set
+        // on the processor until core drops it. Treating those flags as "still busy"
+        // kept the queue retrying until the cycle was discarded, so cards whose output
+        // trips such a stopper never got an automatic rewrite.
+        if (stream?.isFinalizing) return '正在完成回复收尾';
+        if (core.is_send_press || (stream && !stream.isStopped && !stream.isFinished)) return '正在生成回复';
+    }
     // Native swipeGenerate() sets swipeState = SWIPING and then bails out with a
     // bare `return` when the target message DOM is not valid, never resetting the
     // state. Trusting that enum alone left the chat permanently "swiping": the
     // rewrite button stayed disabled and the automatic queue retried forever.
     // Only block when a swipe is actually observable in the UI.
-    if (core.swipeState === SWIPE_STATE.SWIPING && swipeLooksActive()) return '正在切换回复版本';
+    if (swiping) return '正在切换回复版本';
     // Native messageEdit() hides the normal buttons and shows the edit controls,
     // and this ST version does assign SWIPE_STATE.EDITING. Keep both checks: the
     // enum catches programmatic edits, the DOM check catches the editor itself.
@@ -257,12 +258,18 @@ function view() {
             : latestReply(ctx));
     const saved = reply?.message.extra?.[REVISION];
     const blocker = rewriteBlocker(ctx);
+    const stream = ctx.streamingProcessor;
+    const streamingActive = Boolean(core.is_send_press || (stream && !stream.isStopped && !stream.isFinished));
+    const streamingMesId = running?.generating && !running.generationFinished
+        ? (liveReply(running)?.index ?? running.index)
+        : (streamingActive && ctx.chat.length ? ctx.chat.length - 1 : null);
     return {
         reply, link: running ? null : versionLink(reply), status, busy: Boolean(running || arming),
         cancelled: Boolean(running?.cancelled), stopping: Boolean(running?.stopRequested),
         stopped: Boolean(saved?.stopped), networkLabelAtStart: running?.networkLabelAtStart,
         receiving: Boolean(running?.generating && !running.generationFinished && !running.replyReceived
             && !running.stopRequested && !running.cancelled),
+        streamingMesId,
         canBrowse: Boolean(running && !running.cancelled && currentChatKey(ctx) === running.key
             && ctx.chat[running.index] === running.source),
         idle: !blocker, blocker, composerBusy: composerBusy(), timing: running?.timing ?? saved?.timing,
@@ -540,7 +547,7 @@ async function rewrite(attempt, automatic = true, notice = null) {
         // Arm the rewrite route ONLY after prepare & waitMvuWindow complete, right
         // before triggering the actual generation call, and release immediately when
         // generation returns so commit/MVU/event broadcasts cannot hijack other requests.
-        const route = deps.beginRoute({ ...resolved, automatic });
+        const route = deps.beginRoute({ ...resolved, automatic, draftText: job.original.mes });
         route.automatic = automatic;
         job.route = route;
         const diagnosticId = route.id || job.id;
@@ -575,6 +582,9 @@ async function rewrite(attempt, automatic = true, notice = null) {
         if (!sameJob(job)) throw new Error('重写已取消或聊天已变化');
         if (!last || (!job.inplace && last === job.source) || last.is_user || last.is_system
             || !last.mes?.trim() || last.mes.trim() === '...') throw new Error('未收到可用的重写正文');
+        if (typeof hasUsableProse === 'function' && !hasUsableProse(last.mes)) {
+            throw new Error('重写结果仅包含剖析标签，缺少正文');
+        }
         job.phase = 'commit';
         if (!job.userStopRequested) setStatus(job.mvu ? '正在整理重写稿的 MVU 变量' : '正在保存重写稿');
         // The rewrite reply is truncated by the same card rule, so its closing
@@ -874,6 +884,7 @@ function enable() {
     for (const type of [events.CHAT_CHANGED, events.MAIN_API_CHANGED, events.OAI_PRESET_CHANGED_BEFORE,
         events.CONNECTION_PROFILE_LOADED]) {
         subscribe(type, () => {
+            staleStreamGuard?.reset();
             clearPending();
             cycle = null;
             if (arming) {
@@ -933,6 +944,7 @@ function resumeBackgroundWork() {
 
 function disable() {
     installed = false;
+    staleStreamGuard?.reset();
     arming = false;
     armingCancelled = true;
     clearPending();

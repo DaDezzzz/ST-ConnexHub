@@ -4,6 +4,8 @@ import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { clonePlain, chatKey } from '../utils.js';
 import { createRewriteRouter } from '../transport.js';
+import { hasUsableProse } from '../rewrite/analysis.js';
+import { createStaleStreamGuard } from '../rewrite/stream-guard.js';
 
 const controllerUrl = new URL('../rewrite/controller.js', import.meta.url).href;
 const controllerSource = readFileSync(new URL('../rewrite/controller.js', import.meta.url), 'utf8');
@@ -232,6 +234,8 @@ function createHarness({
         ownsTail: () => true,
         feedbackIndexOf: (job, c = ctx) => c.chat.indexOf(job.feedback, job.index + 1),
         rememberStoppedFallback() {},
+        hasUsableProse,
+        createStaleStreamGuard,
         structuredClone,
         console,
         getComputedStyle: el => ({ display: el?.style?.display || 'block', visibility: 'visible', opacity: '1' }),
@@ -536,4 +540,20 @@ test('an observable swipe still blocks rewriting', async () => {
     await f.context.rewrite(attemptFor(f.source), false);
 
     assert.equal(f.records.length, 0);
+});
+
+test('rewrite reply containing only <pre> analysis without story prose rolls back instead of overwriting draft', async () => {
+    let committed = 0;
+    const f = createHarness({
+        inplace: true,
+        generateInplaceImpl: async () => message('<pre>仅输出剖析，忘记写正文</pre>'),
+        commitInplaceImpl: async () => { committed++; },
+    });
+
+    await f.context.rewrite(attemptFor(f.source), false);
+
+    assert.equal(committed, 0, 'must never commit a reply with no prose beyond <pre>');
+    const failed = f.records.at(-1);
+    assert.equal(failed.outcome, 'failed');
+    assert.match(failed.error.message, /缺少正文/);
 });

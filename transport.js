@@ -20,6 +20,7 @@ import {
 } from './yaml.js';
 import { briefError } from './utils.js';
 import { REWRITE_REQUEST, applyRewriteMetadata, rewriteDiagnosticMetadata } from './rewrite/routing.js';
+import { stripAnalysisFromMessages, applyRewritePromptOverride } from './rewrite/analysis.js';
 
 export function isQuietGenerateData(generateData) {
     return Boolean(generateData && (generateData.type === 'quiet' || generateData.quiet_prompt));
@@ -190,6 +191,16 @@ export function applyActiveConnection(generateData, { store, router, sources }) 
     const normalized = fmt.normalizeEndpoint(conn.endpoint);
     if (!normalized.url) return false;
     const model = String(route?.model || conn.model || '').trim();
+
+    if (Array.isArray(generateData.messages)) {
+        stripAnalysisFromMessages(generateData.messages);
+        if (route && store.rewrite?.skipPresetCot !== false) {
+            applyRewritePromptOverride(generateData.messages, {
+                mvu: Boolean(store.rewrite?.mvu),
+                draftText: route.draftText || '',
+            });
+        }
+    }
 
     // Always wipe stale native oai_settings transport & credential fields on both
     // normal and rewrite requests before applying the active connection's own config.

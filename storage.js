@@ -51,6 +51,7 @@ export const DEFAULT_SETTINGS = {
         availableModels: [],
         modelCache: {},
         mvu: false,
+        skipPresetCot: true,
         baseFeedback: '',
         feedback: '',
     },
@@ -139,6 +140,7 @@ export function ensureRewriteSettings(store) {
         if (typeof value[key] !== 'string') value[key] = '';
     }
     if (typeof value.mvu !== 'boolean') value.mvu = false;
+    if (typeof value.skipPresetCot !== 'boolean') value.skipPresetCot = true;
     if (!Array.isArray(value.availableModels)) value.availableModels = [];
     if (!value.modelCache || typeof value.modelCache !== 'object' || Array.isArray(value.modelCache)) {
         value.modelCache = {};

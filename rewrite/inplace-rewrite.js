@@ -13,6 +13,46 @@ const usable = message => message && !message.is_user && !message.is_system
     && Boolean(message.mes?.trim()) && message.mes.trim() !== '...';
 const isTailEntry = message => Boolean(message) && !message.is_user && message.extra?.[TEMP] == null;
 
+function stripTransaction(message) {
+    if (!message || typeof message !== 'object') return message;
+    delete message.extra?.[TRANSACTION];
+    delete message.extra?.auto_rewrite_mvu;
+    if (Array.isArray(message.swipe_info)) {
+        for (const entry of message.swipe_info) {
+            delete entry?.extra?.[TRANSACTION];
+            delete entry?.extra?.auto_rewrite_mvu;
+        }
+    }
+    return message;
+}
+
+function rebuildOriginal(source, record) {
+    if (record.original) return stripTransaction(clone(record.original));
+    const original = stripTransaction(clone(source));
+    const swipeId = Number.isInteger(record.swipeId) ? record.swipeId : 0;
+    const count = Math.max(record.swipeCount || 0, swipeId + 1);
+    if (record.hadSwipes === false) {
+        delete original.swipes;
+        delete original.swipe_info;
+    } else {
+        original.swipes = Array.isArray(original.swipes) ? original.swipes.slice(0, count) : [];
+        original.swipes[swipeId] = record.draft.mes;
+        original.swipe_info = Array.isArray(original.swipe_info) ? original.swipe_info.slice(0, count) : [];
+        original.swipe_info[swipeId] = info(record.draft);
+    }
+    if (record.hadSwipeId === false) delete original.swipe_id;
+    else original.swipe_id = swipeId;
+    original.mes = record.draft.mes;
+    original.send_date = record.draft.send_date;
+    original.gen_started = record.draft.gen_started;
+    original.gen_finished = record.draft.gen_finished;
+    if (record.draft.title === undefined) delete original.title;
+    else original.title = record.draft.title;
+    original.extra = clone(record.draft.extra ?? {});
+    if (Array.isArray(original.variables)) original.variables = original.variables.slice(0, count);
+    return original;
+}
+
 export const canRewriteInplace = () => getContext().mainApi === 'openai'
     && typeof getContext().setExtensionPrompt === 'function' && typeof getContext().swipe?.to === 'function';
 
@@ -56,20 +96,41 @@ export async function prepareInplace(job, feedback) {
     job.inplaceFeedback = substituted;
     job.inplace = true;
     job.injectionKeys = [`auto_rewrite_${job.id}_draft`, `auto_rewrite_${job.id}_feedback`];
+    stripTransaction(job.original);
     const source = job.source;
+    const hadSwipes = Array.isArray(job.original.swipes) && job.original.swipes.length > 0;
+    const hadSwipeId = job.original.swipe_id !== undefined;
     source.swipes ??= [source.mes];
     if (!source.swipes.length) source.swipes.push(source.mes);
     source.swipe_id ??= 0;
     source.swipes[job.attempt.swipeId] = job.attempt.text;
     source.swipe_info ??= [];
-    source.swipe_info[job.attempt.swipeId] = info(job.original);
+    for (const entry of source.swipe_info) {
+        delete entry?.extra?.[TRANSACTION];
+        delete entry?.extra?.auto_rewrite_mvu;
+    }
+    const draftInfo = info(job.original);
+    source.swipe_info[job.attempt.swipeId] = draftInfo;
     job.targetSwipe = source.swipes.length;
     source.extra ??= {};
+    // Persist only the single draft swipe metadata (never a nested copy of all
+    // swipes) so repeated rewrites keep saveChat() fast and compact.
     source.extra[TRANSACTION] = {
         id: job.id,
         index: job.index,
-        original: clone(job.original),
+        swipeId: job.attempt.swipeId,
+        swipeCount: source.swipes.length,
+        hadSwipes,
+        hadSwipeId,
         tailCount: (job.tail ?? []).length,
+        draft: {
+            mes: job.attempt.text,
+            send_date: draftInfo.send_date,
+            gen_started: draftInfo.gen_started,
+            gen_finished: draftInfo.gen_finished,
+            title: job.original.title,
+            extra: clone(draftInfo.extra ?? {}),
+        },
     };
     // Native saveReply increments swipes.length for a swipe generation. Do not
     // pre-create an empty slot: it shifts the generated text to the next index
@@ -164,7 +225,7 @@ function renderMissingTail(ctx, job, tail) {
 export async function commitInplace(job, result) {
     if (!ownsInplace(job)) throw new Error('聊天已变化，未覆盖新的聊天内容');
     const ctx = getContext();
-    const original = clone(job.original);
+    const original = stripTransaction(clone(job.original));
     original.swipes ??= [original.mes];
     if (!original.swipes.length) original.swipes.push(original.mes);
     original.swipes[job.attempt.swipeId] = job.attempt.text;
@@ -242,7 +303,7 @@ export async function restoreInplace(job) {
     }
     const owned = ownsInplace(job);
     restoreMvu(job, { restoreChat: owned });
-    const original = clone(job.original);
+    const original = stripTransaction(clone(job.original));
     for (const key of Object.keys(job.source)) if (!Object.hasOwn(original, key)) delete job.source[key];
     Object.assign(job.source, original);
     const tail = (job.tail ?? []).filter(message => !message.is_user && message.extra?.[TEMP]?.id !== job.id);
@@ -265,10 +326,11 @@ export async function restoreInplace(job) {
 
 export async function recoverInplace() {
     const ctx = getContext();
-    const index = ctx.chat.findIndex(m => m.extra?.[TRANSACTION]?.original);
+    const index = ctx.chat.findIndex(m => m.extra?.[TRANSACTION]?.original || m.extra?.[TRANSACTION]?.draft);
     if (index < 0) return false;
     const source = ctx.chat[index];
     const record = source.extra[TRANSACTION];
+    const original = rebuildOriginal(source, record);
     const stoppedResultIndex = record.stopped?.resultIndex;
     const tail = Number.isInteger(record.tailCount) && record.tailCount >= 0
         ? ctx.chat.slice(index + 1, index + 1 + record.tailCount).filter(isTailEntry)
@@ -280,11 +342,11 @@ export async function recoverInplace() {
             id: record.id,
             index,
             source,
-            original: record.original,
+            original,
             key: keyOf(ctx),
             prefix: ctx.chat.slice(0, index),
             tail,
-            attempt: { swipeId: record.original.swipe_id ?? 0, text: record.original.mes },
+            attempt: { swipeId: original.swipe_id ?? 0, text: original.mes },
             targetSwipe: record.stopped.targetSwipe,
             stoppedIndex: record.stopped.resultIndex,
             timing: record.stopped.timing,
@@ -302,7 +364,7 @@ export async function recoverInplace() {
         id: record.id,
         index,
         source,
-        original: record.original,
+        original,
         key: keyOf(ctx),
         prefix: ctx.chat.slice(0, index),
         tail,
