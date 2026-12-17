@@ -9,6 +9,7 @@ import {
     applyRewritePromptOverride,
     collapsePreAnalysisInDom,
     restoreCollapsedPreAnalysis,
+    createPreRegexShield,
 } from '../rewrite/analysis.js';
 import { createStaleStreamGuard } from '../rewrite/stream-guard.js';
 import { createRewriteRouter, applyActiveConnection } from '../transport.js';
@@ -359,6 +360,73 @@ test('collapsePreAnalysisInDom wraps assistant <pre> closed by default, skips co
     assert.equal(text0.children[0], analysisPre);
     assert.equal(text2.children[0], streamingPre);
     assert.equal(analysisPre.dataset.cxhAnalysisWrapped, undefined);
+
+    // Analysis <pre> containing inline <code> alongside prose text must still collapse,
+    // while fenced <pre><code>...</code></pre> stays untouched.
+    const mixedPre = makeNode('pre', { textContent: '旧稿里 <content> 标签写法太生硬。' });
+    const inlineCode = makeNode('code', { textContent: '<content>' });
+    mixedPre.append(inlineCode);
+    mixedPre.childNodes = [
+        { nodeType: 3, textContent: '旧稿里 ' },
+        inlineCode,
+        { nodeType: 3, textContent: ' 标签写法太生硬。' },
+    ];
+    codePre.childNodes = [codePre.children[0]];
+    const mes3 = makeNode('div', { className: 'mes', attrs: { mesid: '3', is_user: 'false' } });
+    const text3 = makeNode('div', { className: 'mes_text' });
+    text3.append(mixedPre);
+    mes3.append(text3);
+    chat.append(mes3);
+    assert.equal(collapsePreAnalysisInDom(chat, { skipMesId: null, doc }), 3);
+    assert.equal(text3.children[0].tagName, 'DETAILS');
+    assert.equal(codePre.parentNode, text0);
+});
+
+test('createPreRegexShield isolates <pre> analysis from cross-boundary hide regexes and escapes inner tags safely', () => {
+    const shield = createPreRegexShield();
+    const raw = [
+        '<pre>',
+        '重写需要保留规范（`<status_bar>`、`<content>`、`<meow_FM>`、`<UpdateVariable>`），不可遗漏。',
+        '</pre>',
+        '',
+        '<status_bar>[Info|正常状态栏]</status_bar>',
+        '<content>这是完整的两千字新正文，绝不能被跨界正则误删。</content>',
+        '<UpdateVariable><Analysis>内部变量</Analysis></UpdateVariable>',
+        '<StatusPlaceHolderImpl/>',
+    ].join('\n');
+
+    // 1. BEFORE_REGEX shields <pre>, leaving real tags outside intact.
+    const shielded = shield.shieldBeforeRegex(raw, { isUser: false, isSystem: false, isReasoning: false });
+    assert.doesNotMatch(shielded, /<\/pre>/);
+    assert.equal(shield.size(), 1);
+
+    // 2. Simulate global/card regexes running on the shielded message.
+    let afterRegex = shielded.replace(/<UpdateVariable>[\s\S]*?<\/UpdateVariable>/g, '');
+    afterRegex = afterRegex.replace(/<StatusPlaceHolderImpl\/>/g, '<div class="status-card">147KB_STATUS_HTML</div>');
+
+    // 3. AFTER_REGEX restores <pre> with inner `<...>` escaped, while prose + status bar survive intact!
+    const restored = shield.restoreAfterRegex(afterRegex);
+    assert.equal(shield.size(), 0, 'stash must be cleaned up immediately after restore');
+    assert.match(restored, /^<pre>[\s\S]*?&lt;UpdateVariable&gt;[\s\S]*?<\/pre>/);
+    assert.match(restored, /<content>这是完整的两千字新正文，绝不能被跨界正则误删。<\/content>/);
+    assert.match(restored, /<div class="status-card">147KB_STATUS_HTML<\/div>/);
+    assert.doesNotMatch(restored, /<Analysis>内部变量<\/Analysis>/);
+
+    // 4. User messages, pure <pre><code> blocks, and Markdown fenced code blocks must NOT be touched.
+    const userMsg = '<pre>用户发的 <UpdateVariable></pre>';
+    assert.equal(shield.shieldBeforeRegex(userMsg, { isUser: true }), userMsg);
+    const codeBlock = '<pre><code class="lang-html">&lt;div&gt;code&lt;/div&gt;</code></pre>';
+    assert.equal(shield.shieldBeforeRegex(codeBlock, { isUser: false }), codeBlock);
+    const fenced = '```html\n<pre>示例</pre>\n```';
+    assert.equal(shield.shieldBeforeRegex(fenced, { isUser: false }), fenced);
+
+    // 5. Malformed double-open `<pre>...<pre>` is also normalized to `<pre>...</pre>`.
+    const malformed = '<pre>忘记斜杠提到 <UpdateVariable><pre>\n\n正文仍在。<UpdateVariable>x</UpdateVariable>';
+    const mShield = shield.shieldBeforeRegex(malformed, { isUser: false });
+    const mAfter = mShield.replace(/<UpdateVariable>[\s\S]*?<\/UpdateVariable>/g, '');
+    const mRestored = shield.restoreAfterRegex(mAfter);
+    assert.match(mRestored, /<pre>忘记斜杠提到 &lt;UpdateVariable&gt;<\/pre>/);
+    assert.match(mRestored, /正文仍在。/);
 });
 
 test('createStaleStreamGuard preserves immediate cutoff pass-through and releases leaked finalizing/aborted streams', () => {

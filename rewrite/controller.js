@@ -11,7 +11,7 @@ import { mvuBusy, mvuFeedback, prepareMvu, resetMvuFeedback, finishMvu, syncMvuC
 import { canRewriteInplace, prepareInplace, generateInplace, commitInplace, restoreInplace,
     recoverInplace, ownsInplace, updateInplacePrompts, clearInplacePrompts, getInplaceReply, rememberStoppedInplace } from './inplace-rewrite.js';
 import { REVISION, TEMP, remember, collapse, restore, recover, markStaging, liveReply, showStaging, versionLink, jumpVersion, ownsTail, feedbackIndexOf, rememberStoppedFallback } from './revisions.js';
-import { hasUsableProse } from './analysis.js';
+import { hasUsableProse, createPreRegexShield } from './analysis.js';
 import { createStaleStreamGuard } from './stream-guard.js';
 
 // Unified "self-critique in <pre>, then rewrite from scratch" prompt (second-person default).
@@ -24,9 +24,10 @@ export const DEFAULT_FEEDBACK = `上一轮正文我不太满意，请重新认�
 场上的角色真的会像上一稿那样排着队轮流开口、说那些不痛不痒的套话吗？
 回到第二人称现场，“你”真的能看见、听见或提前猜出那些事吗？场上的物品与武器去向、动作和距离经得起推敲吗？
 
-先在 <pre>...</pre> 标签内彻底剖析你的想法（1000～1500字），然后忘掉旧稿的段落顺序和句式，直接输出完整的新正文。`;
+先在 <pre>...</pre> 标签内彻底剖析你的想法（1000～1500字；剖析内提及状态栏、变量或正文区块时请用中文名称，勿写尖括号标签名），然后忘掉旧稿的段落顺序和句式，直接输出完整的新正文。`;
 
-const REWRITE_STYLE_HREF = new URL('./ui.css', import.meta.url).href;
+const REWRITE_STYLE_VERSION = '20261216';
+const REWRITE_STYLE_HREF = new URL(`./ui.css?v=${REWRITE_STYLE_VERSION}`, import.meta.url).href;
 
 let installed = false;
 let ui;
@@ -38,6 +39,8 @@ let armingCancelled = false;
 let scheduler;
 let sequence = 0;
 const staleStreamGuard = typeof createStaleStreamGuard === 'function' ? createStaleStreamGuard() : null;
+const preRegexShield = typeof createPreRegexShield === 'function' ? createPreRegexShield() : null;
+let formatterHooksRegistered = false;
 // Set in capture phase when the stop came from the person (stop button, Esc)
 // rather than from another extension calling stopGeneration() mid-stream.
 let userStopRequested = false;
@@ -693,14 +696,33 @@ export function createRewriteController(dependencies) {
 
 function enable() {
     if (installed) return;
-    if (!document.querySelector('link[data-cxh-rewrite-style]')) {
+    const existingStyle = document.querySelector('link[data-cxh-rewrite-style]');
+    if (!existingStyle) {
         const link = document.createElement('link');
         link.rel = 'stylesheet';
         link.dataset.cxhRewriteStyle = '1';
         link.href = REWRITE_STYLE_HREF;
         document.head.append(link);
+    } else if (existingStyle.href !== REWRITE_STYLE_HREF) {
+        existingStyle.href = REWRITE_STYLE_HREF;
     }
     installed = true;
+    const messageFormatter = getContext()?.messageFormatter;
+    if (!formatterHooksRegistered && preRegexShield && typeof messageFormatter?.addHook === 'function') {
+        const beforeStage = messageFormatter.stage?.BEFORE_REGEX ?? 'beforeRegex';
+        const afterStage = messageFormatter.stage?.AFTER_REGEX ?? 'afterRegex';
+        const earliest = messageFormatter.order?.EARLIEST ?? 0;
+        const latest = messageFormatter.order?.LATEST ?? 100;
+        messageFormatter.addHook((mes, ctx) => (installed ? preRegexShield.shieldBeforeRegex(mes, ctx) : mes), {
+            stage: beforeStage,
+            order: earliest,
+        });
+        messageFormatter.addHook(mes => (installed ? preRegexShield.restoreAfterRegex(mes) : mes), {
+            stage: afterStage,
+            order: latest,
+        });
+        formatterHooksRegistered = true;
+    }
     scheduler = createBackgroundScheduler(drainQueue);
     const { eventTypes: events } = getContext();
     ui = createRewriteUI({
@@ -818,6 +840,7 @@ function enable() {
         if (!running) mvuReadyAt = Date.now() + 3100;
         textSettledAt = Math.max(textSettledAt, Date.now() + TEXT_SETTLE_MS);
         ui?.refresh();
+        schedulePostRenderCollapse();
         // Cards that render extra entries after the reply, or stop it from another
         // extension, do not deliver a usable MESSAGE_RECEIVED for our turn. The end
         // of generation is the last chance to queue the rewrite.
@@ -907,7 +930,14 @@ function enable() {
     }
     subscribe(events.CHAT_LOADED, () => { ui?.install(); void recoverInterrupted(); });
     for (const type of [events.MESSAGE_SWIPED, events.MESSAGE_UPDATED, events.MESSAGE_EDITED, events.MESSAGE_DELETED,
-        events.CHARACTER_MESSAGE_RENDERED, events.MORE_MESSAGES_LOADED]) subscribe(type, () => ui?.refresh());
+        events.CHARACTER_MESSAGE_RENDERED, events.MORE_MESSAGES_LOADED]) {
+        subscribe(type, () => {
+            ui?.refresh();
+            if (type === events.CHARACTER_MESSAGE_RENDERED || type === events.MESSAGE_UPDATED || type === events.MESSAGE_SWIPED) {
+                schedulePostRenderCollapse();
+            }
+        });
+    }
     subscribe(events.MESSAGE_SENT, id => {
         const sent = getContext().chat[Number(id)];
         if (running && sent === running.feedback) return;
@@ -934,6 +964,20 @@ function enable() {
     void recoverInterrupted();
 }
 
+let settleCollapseTimer = null;
+
+function schedulePostRenderCollapse() {
+    if (typeof globalThis.setTimeout !== 'function') return;
+    if (settleCollapseTimer && typeof globalThis.clearTimeout === 'function') {
+        globalThis.clearTimeout(settleCollapseTimer);
+    }
+    settleCollapseTimer = globalThis.setTimeout(() => {
+        settleCollapseTimer = null;
+        if (installed) ui?.refresh();
+    }, 180);
+    settleCollapseTimer?.unref?.();
+}
+
 function resumeBackgroundWork() {
     if (!installed) return;
     ui?.sync();
@@ -944,6 +988,11 @@ function resumeBackgroundWork() {
 
 function disable() {
     installed = false;
+    preRegexShield?.clear();
+    if (settleCollapseTimer && typeof globalThis.clearTimeout === 'function') {
+        globalThis.clearTimeout(settleCollapseTimer);
+        settleCollapseTimer = null;
+    }
     staleStreamGuard?.reset();
     arming = false;
     armingCancelled = true;

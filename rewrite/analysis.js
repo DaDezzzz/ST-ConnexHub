@@ -12,9 +12,11 @@ const FENCE_RE = /```[\s\S]*?```/g;
 const CLOSED_PRE_RE = /<(prex?)(?:\s[^>]*)?>([\s\S]*?)<\/\1>/gi;
 const MALFORMED_DOUBLE_OPEN_PRE_RE = /<pre(?:\s[^>]*)?>([\s\S]*?)<pre(?:\s[^>]*)?>/i;
 const CODE_TAG_RE = /<\/?code\b/i;
+const PURE_CODE_BLOCK_INNER_RE = /^\s*<code\b[^>]*>[\s\S]*<\/code>\s*$/i;
+const PRE_SHIELD_TOKEN_RE = /\uE000CXHPRE_(\d+)_(\d+)\uE001/g;
 
 export const REWRITE_SKIP_COT_INSTRUCTION = `[重写阶段覆盖指令]
-当前为「正文重写」任务，而非首轮起稿。请忽略原预设中要求输出的思维链、草稿本、剧情规划或自检模板，严格按照前文的修改意见执行（如修改意见要求先在 <pre>...</pre> 中剖析，则仅输出该 <pre> 剖析块与完整新正文，不要叠套原预设的思考标签或额外说明）。`;
+当前为「正文重写」任务，而非首轮起稿。请忽略原预设中要求输出的思维链、草稿本、剧情规划或自检模板，严格按照前文的修改意见执行（如修改意见要求先在 <pre>...</pre> 中剖析，则仅输出该 <pre> 剖析块与完整新正文，不要叠套原预设的思考标签或额外说明；剖析内提及状态栏、变量等区块时请用中文名，勿直接写尖括号标签名）。`;
 
 export const REWRITE_SKIP_COT_MVU_SUFFIX = '如角色卡要求在正文末尾附带 MVU / 状态变量更新块，请照常保留并完整输出，不可遗漏。';
 
@@ -173,11 +175,116 @@ export function applyRewritePromptOverride(messages, { mvu = false, draftText = 
     return { strippedPrefills, appended: true };
 }
 
+function escapePreInnerHtml(text) {
+    return String(text ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+function isPureCodePreInner(inner) {
+    return PURE_CODE_BLOCK_INNER_RE.test(String(inner ?? ''));
+}
+
+/**
+ * Protects assistant `<pre>...</pre>` rewrite analysis blocks across SillyTavern's
+ * display regex stage (`BEFORE_REGEX` -> custom regexes -> `AFTER_REGEX`).
+ *
+ * Without this shield, mentioning a tag name like `<UpdateVariable>` or `<status_bar>`
+ * inside `<pre>` causes global/card hide regexes (`<UpdateVariable>[\s\S]*?</UpdateVariable>`)
+ * to match across `</pre>` into the real block at the end of the reply — deleting `</pre>`
+ * and the entire story prose in between, leaving an unclosed `<pre>` that swallows trailing
+ * HTML status bars into a giant collapsed block.
+ */
+export function createPreRegexShield({ maxPending = 32 } = {}) {
+    const stash = new Map();
+    let seq = 0;
+
+    function pruneIfNeeded() {
+        while (stash.size > maxPending) {
+            const oldestKey = stash.keys().next().value;
+            if (oldestKey === undefined) break;
+            stash.delete(oldestKey);
+        }
+    }
+
+    function shieldBeforeRegex(mes, ctx = {}) {
+        if (typeof mes !== 'string' || !mes) return mes;
+        if (ctx?.isUser || ctx?.isSystem || ctx?.isReasoning) return mes;
+        if (!/<prex?(?:\s|>)/i.test(mes)) return mes;
+
+        const { masked, restore } = protectFences(mes);
+        const blocks = [];
+        const id = String(++seq);
+
+        let working = masked.replace(CLOSED_PRE_RE, (match, _tag, inner) => {
+            if (isPureCodePreInner(inner)) return match;
+            const index = blocks.length;
+            blocks.push(inner);
+            return `\uE000CXHPRE_${id}_${index}\uE001`;
+        });
+
+        // Also normalize malformed double-open `<pre>...<pre>` when `</pre>` is absent.
+        const malformed = working.match(MALFORMED_DOUBLE_OPEN_PRE_RE);
+        if (malformed && !/<\/pre>/i.test(malformed[0]) && !isPureCodePreInner(malformed[1])) {
+            const index = blocks.length;
+            blocks.push(malformed[1]);
+            working = working.replace(malformed[0], `\uE000CXHPRE_${id}_${index}\uE001`);
+        }
+
+        if (!blocks.length) return mes;
+        stash.set(id, blocks);
+        pruneIfNeeded();
+        return restore(working);
+    }
+
+    function restoreAfterRegex(mes) {
+        if (typeof mes !== 'string' || !mes.includes('\uE000CXHPRE_')) return mes;
+        const touchedIds = new Set();
+        const restored = mes.replace(PRE_SHIELD_TOKEN_RE, (match, id, idxStr) => {
+            const blocks = stash.get(id);
+            if (!blocks) return match;
+            touchedIds.add(id);
+            const inner = blocks[Number(idxStr)];
+            if (inner === undefined) return match;
+            return `<pre>${escapePreInnerHtml(inner)}</pre>`;
+        });
+        for (const id of touchedIds) stash.delete(id);
+        return restored;
+    }
+
+    return {
+        shieldBeforeRegex,
+        restoreAfterRegex,
+        clear() { stash.clear(); },
+        size() { return stash.size; },
+    };
+}
+
 function isCodePreElement(pre) {
     if (!pre) return true;
-    if (typeof pre.querySelector === 'function' && pre.querySelector('code')) return true;
     const cls = String(pre.className || '');
     if (/\b(?:hljs|language-[\w-]+|code-block)\b/i.test(cls)) return true;
+    const hasDirectProseOutsideCode = () => {
+        if (!pre.childNodes || !pre.childNodes.length) return false;
+        return Array.from(pre.childNodes).some(
+            node => node?.nodeType === 3 && String(node.textContent || '').trim().length > 0,
+        );
+    };
+    const children = Array.isArray(pre.children) ? pre.children : Array.from(pre.children || []);
+    const directCode = children.find(child => String(child?.tagName || '').toUpperCase() === 'CODE');
+    if (directCode) {
+        if (pre.childNodes && pre.childNodes.length) {
+            return !hasDirectProseOutsideCode();
+        }
+        return !String(pre.textContent || '').trim();
+    }
+    if (typeof pre.querySelector === 'function' && pre.querySelector('code')) {
+        if (pre.childNodes && pre.childNodes.length) {
+            return !hasDirectProseOutsideCode();
+        }
+        return true;
+    }
     return false;
 }
 

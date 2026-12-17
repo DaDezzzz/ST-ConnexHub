@@ -42,3 +42,16 @@ test('model dropdown span isolates BiDi direction for Safari punctuation safety'
     assert.match(block, /unicode-bidi:\s*isolate/);
 });
 
+test('pre analysis collapse enforces closed body hiding and mobile wrapping without grid blowout', () => {
+    assert.match(css, /details\.cxh-rewrite-analysis:not\(\[open\]\)\s*>\s*\.cxh-rewrite-analysis-body\s*\{\s*display:\s*none\s*!important;/);
+    const box = ruleFor('.cxh-rewrite-analysis');
+    assert.match(box, /width:\s*100%/);
+    assert.match(box, /max-width:\s*100%/);
+    assert.match(box, /min-width:\s*0/);
+    const pre = ruleFor('.cxh-rewrite-analysis-pre');
+    assert.match(pre, /white-space:\s*pre-wrap\s*!important/);
+    assert.match(pre, /overflow-wrap:\s*anywhere\s*!important/);
+    assert.match(pre, /box-shadow:\s*none\s*!important/);
+    assert.match(css, /@media\s*\(max-width:\s*768px\)/);
+});
+

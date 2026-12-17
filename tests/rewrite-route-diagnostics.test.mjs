@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { clonePlain, chatKey } from '../utils.js';
 import { createRewriteRouter } from '../transport.js';
-import { hasUsableProse } from '../rewrite/analysis.js';
+import { hasUsableProse, createPreRegexShield } from '../rewrite/analysis.js';
 import { createStaleStreamGuard } from '../rewrite/stream-guard.js';
 
 const controllerUrl = new URL('../rewrite/controller.js', import.meta.url).href;
@@ -105,6 +105,23 @@ function createHarness({
         resume() { resumeCalls++; },
     });
 
+    const formatterHooks = { beforeRegex: [], afterRegex: [] };
+    const messageFormatter = {
+        stage: { BEFORE_REGEX: 'beforeRegex', AFTER_REGEX: 'afterRegex', AFTER_MARKDOWN: 'afterMarkdown' },
+        order: { EARLIEST: 0, EARLY: 10, NORMAL: 50, LATE: 90, LATEST: 100 },
+        addHook(fn, { stage = 'afterMarkdown', order = 50 } = {}) {
+            if (!formatterHooks[stage]) formatterHooks[stage] = [];
+            formatterHooks[stage].push({ fn, order });
+        },
+        runStage(stage, text, base = {}) {
+            let cur = text;
+            for (const { fn } of [...(formatterHooks[stage] || [])].sort((a, b) => a.order - b.order)) {
+                cur = fn(cur, { ...base, stage });
+            }
+            return cur;
+        },
+    };
+
     const ctx = {
         chat: [source],
         characterId: '0',
@@ -115,6 +132,7 @@ function createHarness({
         name1: 'User',
         mainApi: 'openai',
         powerUserSettings: {},
+        messageFormatter,
         substituteParams: text => text,
         saveChat: async () => {},
         getThumbnailUrl: () => 'thumb',
@@ -235,6 +253,7 @@ function createHarness({
         feedbackIndexOf: (job, c = ctx) => c.chat.indexOf(job.feedback, job.index + 1),
         rememberStoppedFallback() {},
         hasUsableProse,
+        createPreRegexShield,
         createStaleStreamGuard,
         structuredClone,
         console,
@@ -282,6 +301,8 @@ function createHarness({
         headAppends,
         setChatId(id) { chatId = id; },
         get clearPromptsCount() { return clearPromptsCount; },
+        formatterHooks,
+        messageFormatter,
         get beginRouteCalls() { return beginRouteCalls; },
         get releaseCalls() { return releaseCalls; },
         get suspendCalls() { return suspendCalls; },
@@ -342,10 +363,13 @@ test('real createRewriteRouter exposes conn, model, release, suspend and resume'
     handle.release();
 });
 
-test('stylesheet href resolves relative to controller module via import.meta.url', () => {
+test('stylesheet href resolves relative to controller module via import.meta.url with cache-busting query', () => {
     const f = createHarness({ failWith: new Error('unused') });
     assert.equal(f.headAppends.length, 1);
-    assert.equal(f.headAppends[0].href, new URL('../rewrite/ui.css', import.meta.url).href);
+    const actual = new URL(f.headAppends[0].href);
+    const expected = new URL('../rewrite/ui.css', import.meta.url);
+    assert.equal(actual.pathname, expected.pathname);
+    assert.ok(actual.searchParams.get('v'), 'ui.css link must include a cache-busting ?v= query');
     assert.equal(f.headAppends[0].href.startsWith('/scripts/extensions/third-party/ST-ConnexHub/'), false);
 });
 
@@ -556,4 +580,25 @@ test('rewrite reply containing only <pre> analysis without story prose rolls bac
     const failed = f.records.at(-1);
     assert.equal(failed.outcome, 'failed');
     assert.match(failed.error.message, /缺少正文/);
+});
+
+test('controller registers MessageFormatter pre-regex shield once and turns into no-op when disabled', () => {
+    const f = createHarness({ failWith: new Error('unused') });
+    assert.equal(f.formatterHooks.beforeRegex.length, 1);
+    assert.equal(f.formatterHooks.afterRegex.length, 1);
+
+    const sample = '<pre>剖析里提到了 <UpdateVariable></pre>\n\n正文保留。\n<UpdateVariable>删除我</UpdateVariable>';
+    let cur = f.messageFormatter.runStage('beforeRegex', sample, { isUser: false, isSystem: false, isReasoning: false });
+    cur = cur.replace(/<UpdateVariable>[\s\S]*?<\/UpdateVariable>/g, '');
+    cur = f.messageFormatter.runStage('afterRegex', cur, { isUser: false, isSystem: false, isReasoning: false });
+    assert.match(cur, /<pre>剖析里提到了 &lt;UpdateVariable&gt;<\/pre>/);
+    assert.match(cur, /正文保留。/);
+    assert.doesNotMatch(cur, /删除我/);
+
+    // Disable -> hook becomes no-op; re-enable -> does NOT duplicate hooks.
+    f.controller.disable();
+    assert.equal(f.messageFormatter.runStage('beforeRegex', sample, { isUser: false }), sample);
+    f.controller.enable();
+    assert.equal(f.formatterHooks.beforeRegex.length, 1);
+    assert.equal(f.formatterHooks.afterRegex.length, 1);
 });

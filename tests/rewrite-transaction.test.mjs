@@ -420,6 +420,92 @@ test('rewrite UI consolidates bindings, avoids rebuilding unchanged options, pre
     assert.equal(auto.dataset.cxhBound_change, undefined);
 });
 
+test('rewrite UI MutationObserver watches subtree .mes_text for unwrapped <pre> without looping on own details wrapper', () => {
+    let observedTarget = null;
+    let observedOpts = null;
+    let observerCallback = null;
+    let mutationCalls = 0;
+    let collapseCalls = 0;
+
+    const chat = { id: 'chat' };
+    const mesText = {
+        closest(sel) { return sel === '.mes_text' ? mesText : null; },
+    };
+
+    const context = load(uiSource, {
+        collapsePreAnalysisInDom() { collapseCalls++; return 0; },
+        restoreCollapsedPreAnalysis() { return 0; },
+        Option: class { constructor(text, value) { this.text = text; this.value = value; } },
+        document: {
+            activeElement: null,
+            hidden: false,
+            getElementById: id => (id === 'chat' ? chat : null),
+            querySelector: () => null,
+            createElement: () => ({}),
+        },
+        MutationObserver: class {
+            constructor(cb) { observerCallback = cb; }
+            observe(target, opts) { observedTarget = target; observedOpts = opts; }
+            disconnect() {}
+        },
+        requestAnimationFrame: callback => { callback(); },
+        cancelAnimationFrame() {},
+    });
+
+    const ui = context.createRewriteUI({
+        getSettings: () => ({ auto: false, mvu: false, skipPresetCot: true, connectionId: '', model: '', baseFeedback: '', feedback: '' }),
+        getView: () => ({ reply: null, idle: true, busy: false, composerBusy: false, status: '就绪', streamingMesId: null }),
+        getConnections: () => [],
+        getActiveConnection: () => null,
+        defaultFeedback: '',
+        onAuto() {},
+        onSettings() {},
+        onRewrite() {},
+        onJump() {},
+        onVersions() {},
+        onMutation() { mutationCalls++; },
+    });
+
+    ui.install();
+    assert.equal(observedTarget, chat);
+    assert.equal(observedOpts?.childList, true);
+    assert.equal(observedOpts?.subtree, true);
+    assert.equal(collapseCalls, 1);
+
+    // 1. Our own <details data-cxh-rewrite-analysis="1"> insertion must NOT trigger another refresh loop.
+    observerCallback([{
+        type: 'childList',
+        target: mesText,
+        addedNodes: [{ tagName: 'DETAILS', dataset: { cxhRewriteAnalysis: '1' } }],
+    }]);
+    assert.equal(collapseCalls, 1);
+    assert.equal(mutationCalls, 0);
+
+    // 2. Plain text/span update inside .mes_text without <pre> must NOT trigger extra refresh.
+    observerCallback([{
+        type: 'childList',
+        target: mesText,
+        addedNodes: [{ tagName: 'P', dataset: {}, querySelector: () => null }],
+    }]);
+    assert.equal(collapseCalls, 1);
+
+    // 3. Async regex/extension re-render injecting an unwrapped <pre> into .mes_text MUST trigger re-collapse!
+    observerCallback([{
+        type: 'childList',
+        target: mesText,
+        addedNodes: [{ tagName: 'PRE', dataset: {} }],
+    }]);
+    assert.equal(collapseCalls, 2);
+    assert.equal(mutationCalls, 0);
+
+    // 4. Direct #chat childList mutation still calls onMutation + refresh.
+    observerCallback([{ type: 'childList', target: chat, addedNodes: [{ tagName: 'DIV' }] }]);
+    assert.equal(mutationCalls, 1);
+    assert.equal(collapseCalls, 3);
+
+    ui.dispose();
+});
+
 test('rewrite blocker uses the native edit controls, not an unused swipe enum', () => {
     const start = controllerSource.indexOf('function rewriteBlocker(');
     const end = controllerSource.indexOf('\nfunction isIdle(', start);

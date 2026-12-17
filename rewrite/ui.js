@@ -129,6 +129,18 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
         bar.querySelector('[data-caption]').textContent = caption;
     }
 
+    function nodeHasUnwrappedPre(node) {
+        if (!node || typeof node !== 'object') return false;
+        if (node.dataset?.cxhRewriteAnalysis === '1' || node.classList?.contains?.('cxh-rewrite-bar')) return false;
+        if (String(node.tagName || '').toUpperCase() === 'PRE') {
+            return node.dataset?.cxhAnalysisWrapped !== '1';
+        }
+        if (typeof node.querySelector === 'function') {
+            return Boolean(node.querySelector('pre:not([data-cxh-analysis-wrapped="1"])'));
+        }
+        return false;
+    }
+
     function install() {
         // Unified binding of all #cxh_rewrite_* settings controls (single source of truth).
         bindControl('cxh_rewrite_auto', 'change', event => {
@@ -167,8 +179,40 @@ export function createRewriteUI({ getSettings, getView, getConnections, getActiv
 
         const chat = document.getElementById('chat');
         if (!observer && chat) {
-            observer = new MutationObserver(() => { onMutation(); refresh(); });
-            observer.observe(chat, { childList: true });
+            observer = new MutationObserver(records => {
+                let directChatMutation = false;
+                let needsPreRefresh = false;
+                if (!Array.isArray(records) || records.length === 0) {
+                    directChatMutation = true;
+                } else {
+                    for (const record of records) {
+                        if (record.target === chat) {
+                            directChatMutation = true;
+                            break;
+                        }
+                        if (record.type === 'childList' && record.addedNodes?.length) {
+                            const inMesText = typeof record.target?.closest === 'function'
+                                && Boolean(record.target.closest('.mes_text'));
+                            if (inMesText) {
+                                for (const added of record.addedNodes) {
+                                    if (nodeHasUnwrappedPre(added)) {
+                                        needsPreRefresh = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (needsPreRefresh) break;
+                    }
+                }
+                if (directChatMutation) {
+                    onMutation();
+                    refresh();
+                } else if (needsPreRefresh) {
+                    refresh();
+                }
+            });
+            observer.observe(chat, { childList: true, subtree: true });
         }
         sync();
         refresh();
